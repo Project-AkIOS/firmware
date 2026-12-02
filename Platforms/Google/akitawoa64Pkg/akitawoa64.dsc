@@ -28,6 +28,12 @@
   FLASH_DEFINITION               = akitawoa64Pkg/akitawoa64.fdf
   USE_CUSTOM_DISPLAY_DRIVER      = 0
 
+  #
+  # woa64 build switches (TRUE/FALSE)
+  #   WOA64_USB_LOG: the USB log transport (firmware log over USB, kept up under the OS; bring-up probe for now)
+  #
+  DEFINE WOA64_USB_LOG           = TRUE
+
 
 !include ZumaPkg/ZumaPkg.dsc.inc
 
@@ -84,6 +90,9 @@
   # Windows on ARM64 (woa64) drivers (akitawoa64Pkg only)
   akitawoa64Pkg/Drivers/Woa64ConsoleDxe/Woa64ConsoleDxe.inf
   akitawoa64Pkg/Drivers/Woa64WatchdogDxe/Woa64WatchdogDxe.inf
+!if $(WOA64_USB_LOG) == TRUE
+  akitawoa64Pkg/Drivers/Woa64UsbProbeDxe/Woa64UsbProbeDxe.inf
+!endif
   # an EFI serial port over the serial library (the pstore log): applications' serial output lands there too
   MdeModulePkg/Universal/SerialDxe/SerialDxe.inf
   MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf
