@@ -1,0 +1,38 @@
+##
+#  Mirrors the UEFI console (ConOut, ErrOut, ConIn) into the pstore log by adding the serial text console to the
+#  console variables before BDS connects them.
+#
+#  Copyright (c) 2026, AkIOS contributors.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010019
+  BASE_NAME      = WoaConsoleDxe
+  FILE_GUID      = 6D12A9F5-F0C6-419B-A97C-0628A1BCEF18
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 0.1
+  ENTRY_POINT    = WoaConsoleDxeEntry
+
+[Sources]
+  WoaConsoleDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  BaseMemoryLib
+  DebugLib
+  DevicePathLib
+  MemoryAllocationLib
+  UefiBootManagerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEfiSimpleTextOutProtocolGuid   ## CONSUMES
+  gEfiDevicePathProtocolGuid      ## CONSUMES
+
+[Depex]
+  gEfiVariableArchProtocolGuid AND gEfiVariableWriteArchProtocolGuid
