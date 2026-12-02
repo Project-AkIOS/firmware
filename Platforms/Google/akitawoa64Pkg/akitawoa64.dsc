@@ -30,7 +30,7 @@
 
   #
   # woa64 build switches (TRUE/FALSE)
-  #   WOA64_USB_LOG: the USB log transport (firmware log over USB, kept up under the OS; bring-up probe for now)
+  #   WOA64_USB_LOG: the firmware log over USB (a CDC-ACM serial port; phase A: until ExitBootServices)
   #
   DEFINE WOA64_USB_LOG           = TRUE
 
@@ -91,7 +91,7 @@
   akitawoa64Pkg/Drivers/Woa64ConsoleDxe/Woa64ConsoleDxe.inf
   akitawoa64Pkg/Drivers/Woa64WatchdogDxe/Woa64WatchdogDxe.inf
 !if $(WOA64_USB_LOG) == TRUE
-  akitawoa64Pkg/Drivers/Woa64UsbProbeDxe/Woa64UsbProbeDxe.inf
+  akitawoa64Pkg/Drivers/Woa64UsbSerialDxe/Woa64UsbSerialDxe.inf
 !endif
   # an EFI serial port over the serial library (the pstore log): applications' serial output lands there too
   MdeModulePkg/Universal/SerialDxe/SerialDxe.inf

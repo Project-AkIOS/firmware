@@ -1,0 +1,42 @@
+##
+#  The woa64 firmware's log over USB: zuma's DWC3 in device mode as a CDC-ACM serial port streaming the pstore log
+#  (phase A: until ExitBootServices). Built only with WOA64_USB_LOG.
+#
+#  Copyright (c) 2026, AkIOS contributors.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010019
+  BASE_NAME      = Woa64UsbSerialDxe
+  FILE_GUID      = 6F3A2C19-B84E-4D07-9A15-C2E7584D31A6
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 0.1
+  ENTRY_POINT    = Woa64UsbSerialDxeEntry
+
+[Sources]
+  Woa64UsbSerialDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  ZumaPkg/ZumaPkg.dec
+
+[LibraryClasses]
+  ArmSmcLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  DxeServicesTableLib
+  IoLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEfiCpuArchProtocolGuid         ## CONSUMES
+
+[Guids]
+  gEfiEventExitBootServicesGuid   ## CONSUMES
+
+[Depex]
+  gEfiCpuArchProtocolGuid AND gEfiTimerArchProtocolGuid

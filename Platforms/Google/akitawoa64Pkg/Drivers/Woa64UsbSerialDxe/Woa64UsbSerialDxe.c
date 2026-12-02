@@ -1,0 +1,813 @@
+/**
+  The woa64 firmware's log over USB: zuma's DWC3 (dwc3@11210000, DWC_usb31 1.10a) in device mode as one CDC-ACM
+  serial function, so a computer sees a serial port (Windows: usbser.sys, COMx; Linux: /dev/ttyACM0) on which the
+  firmware's log streams live, from the first line of the boot (the pstore pmsg ring, which also holds the UEFI
+  console: Woa64ConsoleDxe mirrors it there).
+
+  The way it is brought up follows AkIOS's own XNU drivers for the same port (hakios.akita_usb.c,
+  akios_usb_phy_zuma.c): Google's bootloader leaves the PHY's supplies on, the PMU's isolation off and the eUSB2
+  repeater's port on, but the eUSB2 PHY held in reset and the controller stopped; so the link and the eUSB2 PHY are
+  made again (the PMU's isolation is checked through the secure monitor, read only), then the controller is stopped,
+  soft-reset, given an event buffer and endpoint 0, and run at high speed. Polled from a 1 ms timer event (the event
+  buffer's interrupt masked); registers as Linux's drivers/usb/dwc3 names them. The physical endpoint 4 refused every
+  Start Transfer in AkIOS's driver, so it is not used: CDC-ACM's bulk pair is endpoint 1 (physical 2 and 3), its
+  notification endpoint 2 IN (physical 5).
+
+  Memory the controller reads and writes (event buffer, TRBs, buffers) is one allocation made uncached through the CPU
+  protocol, its cached lines cleaned and invalidated first.
+
+  Phase A of the woa64 USB log transport: the controller is stopped at ExitBootServices (run/stop cleared) so that it
+  does no DMA into memory the OS owns; the log stops there. Built only with WOA64_USB_LOG (akitawoa64.dsc).
+
+  Copyright (c) 2026, AkIOS contributors.
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#include <Uefi.h>
+#include <Library/ArmSmcLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/CacheMaintenanceLib.h>
+#include <Library/DebugLib.h>
+#include <Library/DxeServicesTableLib.h>
+#include <Library/IoLib.h>
+#include <Library/MemoryAllocationLib.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Protocol/Cpu.h>
+
+#include <Pstore.h>
+
+//
+// the PHY side (akios_usb_phy_zuma.c, step 3 checked, step 4 done)
+//
+#define USBCON_BASE             0x11100000ULL
+#define EUSB_BASE               0x11110000ULL
+#define USBCON_LINKCTRL         0x04
+#define USBCON_LINK_CLKRST      0x0c
+#define USBCON_UTMI_CTRL        0x10
+#define EUSB_RST_CTRL           0x00
+#define EUSB_CMN_CTRL           0x04
+#define EUSB_PLLCFG0            0x08
+#define EUSB_PLLCFG1            0x0c
+#define EUSB_TXTUNE             0x14
+#define EUSB_TESTSE             0x20
+#define PMU_USB_PHY             0x15463eb0ULL   // bit 0 set: the PHY out of isolation
+#define TENSOR_SMC_PMU_SEC_REG  0x82000504u
+#define PMU_REG_READ            0
+
+//
+// the controller
+//
+#define DWC3_BASE               0x11210000ULL
+#define DWC3_SIZE               0x10000
+#define GCTL                    0xc110
+#define GSNPSID                 0xc120
+#define GEVNTADRLO              0xc400
+#define GEVNTADRHI              0xc404
+#define GEVNTSIZ                0xc408
+#define GEVNTCOUNT              0xc40c
+#define DCFG                    0xc700
+#define DCTL                    0xc704
+#define DEVTEN                  0xc708
+#define DSTS                    0xc70c
+#define DALEPENA                0xc720
+#define DEPCMDPAR2(n)           (0xc800 + (n) * 0x10)
+#define DEPCMDPAR1(n)           (0xc804 + (n) * 0x10)
+#define DEPCMDPAR0(n)           (0xc808 + (n) * 0x10)
+#define DEPCMD(n)               (0xc80c + (n) * 0x10)
+
+#define GCTL_PRTCAP_MASK        (3u << 12)
+#define GCTL_PRTCAP_DEVICE      (2u << 12)
+#define GEVNTSIZ_INTMASK        (1u << 31)
+#define DCTL_RUN_STOP           (1u << 31)
+#define DCTL_CSFTRST            (1u << 30)
+#define DSTS_DEVCTRLHLT         (1u << 22)
+#define DEVTEN_DISCONN          (1u << 0)
+#define DEVTEN_USBRST           (1u << 1)
+#define DEVTEN_CONNDONE         (1u << 2)
+
+#define CMD_SETEPCONFIG         1
+#define CMD_SETTRANSFRESOURCE   2
+#define CMD_SETSTALL            4
+#define CMD_STARTTRANSFER       6
+#define CMD_ENDTRANSFER         8
+#define CMD_DEPSTARTCFG         9
+#define CMD_ACT                 (1u << 10)
+#define CMD_FORCERM             (1u << 11)
+#define CMD_PARAM(x)            ((UINT32)(x) << 16)
+#define CMD_STATUS(c)           (((c) >> 12) & 0xf)
+#define CMD_RESOURCE(c)         (((c) >> 16) & 0x7f)
+
+#define CFG0_TYPE(t)            ((UINT32)(t) << 1)
+#define CFG0_MPS(m)             ((UINT32)(m) << 3)
+#define CFG0_FIFO(f)            ((UINT32)(f) << 17)
+#define CFG0_MODIFY             (2u << 30)
+#define CFG1_XFER_COMPLETE      (1u << 8)
+#define CFG1_XFER_NOT_READY     (1u << 10)
+#define CFG1_EP(n)              ((UINT32)(n) << 25)
+
+#define TRB_HWO                 (1u << 0)
+#define TRB_LST                 (1u << 1)
+#define TRB_ISP_IMI             (1u << 10)
+#define TRB_IOC                 (1u << 11)
+#define TRB_NORMAL              (1u << 4)
+#define TRB_SETUP               (2u << 4)
+#define TRB_STATUS2             (3u << 4)
+#define TRB_STATUS3             (4u << 4)
+#define TRB_DATA                (5u << 4)
+
+// physical endpoints
+#define EP0_OUT                 0
+#define EP0_IN                  1
+#define ACM_OUT                 2       // ep1 OUT
+#define ACM_IN                  3       // ep1 IN
+#define ACM_INT                 5       // ep2 IN (notifications; nothing is ever sent)
+#define BULK_MPS                512
+#define ACM_OUT_LEN             512
+#define ACM_IN_LEN              16384
+
+// the controller's memory: 64 KiB, uncached
+#define MEM_SIZE                0x10000
+#define EVT_OFF                 0x0000
+#define EVT_SIZE                4096
+#define TRB_OFF                 0x1000  // a TRB per physical endpoint, 64 bytes apart
+#define SETUP_OFF               0x1400
+#define EP0_BUF_OFF             0x1800
+#define OUT_BUF_OFF             0x2000
+#define IN_BUF_OFF              0x4000  // 16 KiB, to 0x8000
+
+#define POLL_100NS              (10 * 1000)     // 1 ms
+
+typedef struct {
+  UINT32    Bpl, Bph, Size, Ctrl;
+} TRB;
+
+STATIC UINT8     *mMem;                  // uncached, identity-mapped: CPU address = bus address
+STATIC UINT32    mEvtPos;
+STATIC UINT32    mResource[16];
+STATIC EFI_EVENT mPollEvent, mExitEvent;
+STATIC BOOLEAN   mRunning, mAcmOn, mInBusy, mInZlp, mOutRunning;
+STATIC UINT32    mLogCursor;             // next pstore Data offset to send
+STATIC UINT32    mSetups;
+
+enum { EP0_SETUP, EP0_DATA, EP0_WAIT_STATUS, EP0_STATUS } STATIC mEp0State;
+STATIC UINTN     mEp0StatusEp;
+STATIC UINT32    mEp0StatusType;
+STATIC UINT8     mLineCoding[7] = { 0x00, 0xc2, 0x01, 0x00, 0, 0, 8 };   // 115200 8N1 (meaningless on USB)
+STATIC BOOLEAN   mLineCodingOut;
+
+//
+// descriptors: one CDC-ACM function behind an Interface Association (device class 0xef/2/1), so Windows' usbccgp
+// and usbser.sys take it without an INF
+//
+STATIC CONST UINT8  mDevDesc[18] = {
+  18, 1, 0x00, 0x02, 0xef, 0x02, 0x01, 64,
+  0x09, 0x12, 0x01, 0x00,       // 1209:0001 (pid.codes' test ID)
+  0x00, 0x01,                   // bcdDevice 1.00
+  1, 2, 3, 1
+};
+STATIC CONST UINT8  mQualifier[10] = { 10, 6, 0x00, 0x02, 0xef, 0x02, 0x01, 64, 1, 0 };
+STATIC CONST UINT8  mCfgDesc[75] = {
+  9, 2, 75, 0, 2, 1, 0, 0xc0, 50,               // two interfaces, self-powered, 100 mA
+  8, 0x0b, 0, 2, 0x02, 0x02, 0x01, 4,           // Interface Association: interfaces 0-1, CDC ACM
+  9, 4, 0, 0, 1, 0x02, 0x02, 0x01, 4,           // communication interface
+  5, 0x24, 0x00, 0x10, 0x01,                    // header, CDC 1.10
+  5, 0x24, 0x01, 0x00, 1,                       // call management: none, data interface 1
+  4, 0x24, 0x02, 0x02,                          // ACM: line coding and control line state
+  5, 0x24, 0x06, 0, 1,                          // union: 0 controls 1
+  7, 5, 0x82, 3, 16, 0, 9,                      // notifications: interrupt IN ep2 (never sent)
+  9, 4, 1, 0, 2, 0x0a, 0x00, 0x00, 4,           // data interface
+  7, 5, 0x81, 2, BULK_MPS & 0xff, BULK_MPS >> 8, 0,
+  7, 5, 0x01, 2, BULK_MPS & 0xff, BULK_MPS >> 8, 0,
+};
+STATIC CONST CHAR8  *mStrings[] = { NULL, "AkIOS", "AkiWP woa64 firmware log", "akita", "AkiWP Firmware Log" };
+
+STATIC inline UINT32 Rd (UINT32 Off)            { return MmioRead32 (DWC3_BASE + Off); }
+STATIC inline VOID   Wr (UINT32 Off, UINT32 V)  { MmioWrite32 (DWC3_BASE + Off, V); }
+
+STATIC
+VOID
+ClrSet (
+  IN UINT64  Base,
+  IN UINT32  Off,
+  IN UINT32  Clr,
+  IN UINT32  Set
+  )
+{
+  MmioWrite32 (Base + Off, (MmioRead32 (Base + Off) & ~Clr) | Set);
+}
+
+STATIC inline UINT64 MemPa (UINT32 Off)  { return (UINT64)(UINTN)mMem + Off; }
+STATIC inline TRB   *TrbOf (UINTN Ep)    { return (TRB *)(mMem + TRB_OFF + Ep * 64); }
+
+STATIC
+UINT32
+EpCmd (
+  IN UINTN   Ep,
+  IN UINT32  Cmd,
+  IN UINT32  P0,
+  IN UINT32  P1,
+  IN UINT32  P2
+  )
+{
+  UINTN  Index;
+  UINT32 C;
+
+  __asm__ volatile ("dsb sy" ::: "memory");     // the TRB and buffers written before the command
+  Wr (DEPCMDPAR2 (Ep), P2);
+  Wr (DEPCMDPAR1 (Ep), P1);
+  Wr (DEPCMDPAR0 (Ep), P0);
+  Wr (DEPCMD (Ep), Cmd | CMD_ACT);
+  for (Index = 0; Index < 100000; Index++) {
+    C = Rd (DEPCMD (Ep));
+    if (!(C & CMD_ACT)) {
+      return C;
+    }
+  }
+
+  return MAX_UINT32;
+}
+
+STATIC
+BOOLEAN
+StartTransfer (
+  IN UINTN   Ep,
+  IN UINT64  BufPa,
+  IN UINT32  Len,
+  IN UINT32  Type
+  )
+{
+  TRB     *T = TrbOf (Ep);
+  UINT64  TrbPa = MemPa (TRB_OFF + (UINT32)Ep * 64);
+  UINT32  C;
+
+  T->Bpl  = (UINT32)BufPa;
+  T->Bph  = (UINT32)(BufPa >> 32);
+  T->Size = Len;
+  T->Ctrl = Type | TRB_LST | TRB_IOC | TRB_ISP_IMI | TRB_HWO;
+  C = EpCmd (Ep, CMD_STARTTRANSFER, (UINT32)(TrbPa >> 32), (UINT32)TrbPa, 0);
+  mResource[Ep] = CMD_RESOURCE (C);
+  if ((C == MAX_UINT32) || CMD_STATUS (C)) {
+    T->Ctrl &= ~TRB_HWO;
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+STATIC
+VOID
+Ep0SetupNext (
+  VOID
+  )
+{
+  mEp0State = EP0_SETUP;
+  StartTransfer (EP0_OUT, MemPa (SETUP_OFF), 8, TRB_SETUP);
+}
+
+STATIC
+VOID
+ConfigEp (
+  IN UINTN    Ep,
+  IN UINT32   Type,
+  IN UINT32   Mps,
+  IN BOOLEAN  Modify,
+  IN BOOLEAN  Resource
+  )
+{
+  UINT32  P0 = CFG0_TYPE (Type) | CFG0_MPS (Mps) | ((Ep & 1) ? CFG0_FIFO (Ep >> 1) : 0) | (Modify ? CFG0_MODIFY : 0);
+
+  EpCmd (Ep, CMD_SETEPCONFIG, P0, CFG1_XFER_COMPLETE | CFG1_XFER_NOT_READY | CFG1_EP (Ep), 0);
+  if (Resource) {
+    EpCmd (Ep, CMD_SETTRANSFRESOURCE, 1, 0, 0);
+  }
+}
+
+//
+// the log: bytes of the pstore ring not sent yet
+//
+STATIC
+UINT32
+LogPending (
+  VOID
+  )
+{
+  volatile PSTORE_ZONE  *Zone = (volatile PSTORE_ZONE *)(UINTN)PSTORE_PMSG_BASE;
+
+  if ((Zone->Signature != PSTORE_SIGNATURE) || (Zone->Start >= PSTORE_DATA_SIZE)) {
+    return 0;
+  }
+
+  return (Zone->Start + PSTORE_DATA_SIZE - mLogCursor) % PSTORE_DATA_SIZE;
+}
+
+STATIC
+UINT32
+LogTake (
+  OUT UINT8   *Buf,
+  IN  UINT32  Max
+  )
+{
+  volatile PSTORE_ZONE  *Zone = (volatile PSTORE_ZONE *)(UINTN)PSTORE_PMSG_BASE;
+  UINT32                N, Index;
+
+  N = LogPending ();
+  if (N > Max) {
+    N = Max;
+  }
+
+  for (Index = 0; Index < N; Index++) {
+    Buf[Index] = Zone->Data[mLogCursor];
+    mLogCursor = (mLogCursor + 1) % PSTORE_DATA_SIZE;
+  }
+
+  return N;
+}
+
+STATIC
+VOID
+AcmService (
+  VOID
+  )
+{
+  UINT32  Len;
+
+  if (!mAcmOn) {
+    return;
+  }
+
+  if (!mOutRunning) {
+    mOutRunning = StartTransfer (ACM_OUT, MemPa (OUT_BUF_OFF), ACM_OUT_LEN, TRB_NORMAL);
+  }
+
+  if (!mInBusy && ((Len = LogTake (mMem + IN_BUF_OFF, ACM_IN_LEN)) != 0)) {
+    mInZlp  = (Len % BULK_MPS) == 0;
+    mInBusy = StartTransfer (ACM_IN, MemPa (IN_BUF_OFF), Len, TRB_NORMAL);
+  }
+}
+
+STATIC
+VOID
+AcmEnable (
+  VOID
+  )
+{
+  UINTN  Ep;
+
+  if (mAcmOn) {
+    return;
+  }
+
+  // transfer resources for every physical endpoint from 2 on, then the used ones configured (as AkIOS's driver)
+  EpCmd (EP0_OUT, CMD_DEPSTARTCFG | CMD_PARAM (2), 0, 0, 0);
+  for (Ep = 2; Ep < 8; Ep++) {
+    EpCmd (Ep, CMD_SETTRANSFRESOURCE, 1, 0, 0);
+  }
+
+  ConfigEp (ACM_OUT, 2, BULK_MPS, FALSE, FALSE);
+  ConfigEp (ACM_IN, 2, BULK_MPS, FALSE, FALSE);
+  EpCmd (ACM_INT, CMD_SETEPCONFIG, CFG0_TYPE (3) | CFG0_MPS (16) | CFG0_FIFO (ACM_INT >> 1), CFG1_EP (ACM_INT) | (8u << 16), 0);
+  Wr (DALEPENA, Rd (DALEPENA) | (1u << ACM_OUT) | (1u << ACM_IN) | (1u << ACM_INT));
+  mAcmOn      = TRUE;
+  mInBusy     = FALSE;
+  mInZlp      = FALSE;
+  mOutRunning = FALSE;
+  AcmService ();
+  DEBUG ((DEBUG_WARN, "Woa64UsbSerial: configured by the host: the log streams on the serial port\n"));
+}
+
+STATIC
+VOID
+AcmDisable (
+  VOID
+  )
+{
+  if (!mAcmOn) {
+    return;
+  }
+
+  if (mOutRunning) {
+    EpCmd (ACM_OUT, CMD_ENDTRANSFER | CMD_FORCERM | CMD_PARAM (mResource[ACM_OUT]), 0, 0, 0);
+  }
+
+  if (mInBusy) {
+    EpCmd (ACM_IN, CMD_ENDTRANSFER | CMD_FORCERM | CMD_PARAM (mResource[ACM_IN]), 0, 0, 0);
+  }
+
+  Wr (DALEPENA, Rd (DALEPENA) & ~((1u << ACM_OUT) | (1u << ACM_IN) | (1u << ACM_INT)));
+  mAcmOn = mOutRunning = mInBusy = mInZlp = FALSE;
+}
+
+STATIC
+UINT32
+StringDesc (
+  IN  UINTN  Index,
+  OUT UINT8  *Out
+  )
+{
+  CONST CHAR8  *S;
+  UINT32       N = 2;
+
+  if (Index == 0) {
+    Out[0] = 4; Out[1] = 3; Out[2] = 0x09; Out[3] = 0x04;
+    return 4;
+  }
+
+  if (Index >= ARRAY_SIZE (mStrings)) {
+    return 0;
+  }
+
+  for (S = mStrings[Index]; *S && N < 254; S++) {
+    Out[N++] = (UINT8)*S;
+    Out[N++] = 0;
+  }
+
+  Out[0] = (UINT8)N;
+  Out[1] = 3;
+  return N;
+}
+
+STATIC
+VOID
+Ep0Request (
+  VOID
+  )
+{
+  CONST UINT8  *S   = mMem + SETUP_OFF;
+  UINT8        *Buf = mMem + EP0_BUF_OFF;
+  UINT32       Type = S[0], Req = S[1], Value = S[2] | (S[3] << 8), Length = S[6] | (S[7] << 8);
+  UINT32       N    = 0;
+  BOOLEAN      In   = (Type & 0x80) != 0, Ok = TRUE;
+
+  mSetups++;
+  mLineCodingOut = FALSE;
+  if ((Type == 0x21) && (Req == 0x20) && (Length == 7)) {
+    mLineCodingOut = TRUE;                                      // SET_LINE_CODING: its 7 bytes kept
+  } else if ((Type == 0xa1) && (Req == 0x21)) {
+    CopyMem (Buf, mLineCoding, N = sizeof (mLineCoding));       // GET_LINE_CODING
+  } else if ((Type == 0x21) && ((Req == 0x22) || (Req == 0x23))) {
+    ;                                                           // SET_CONTROL_LINE_STATE, SEND_BREAK: taken
+  } else if ((Type & 0x60) != 0) {
+    Ok = FALSE;
+  } else if ((Req == 6) && In) {                                // GET_DESCRIPTOR
+    switch (Value >> 8) {
+      case 1: CopyMem (Buf, mDevDesc, N = sizeof (mDevDesc)); break;
+      case 2: if ((Value & 0xff) == 0) { CopyMem (Buf, mCfgDesc, N = sizeof (mCfgDesc)); } else { Ok = FALSE; } break;
+      case 3: N = StringDesc (Value & 0xff, Buf); Ok = N != 0; break;
+      case 6: CopyMem (Buf, mQualifier, N = sizeof (mQualifier)); break;
+      default: Ok = FALSE;
+    }
+  } else if ((Req == 5) && !In) {                               // SET_ADDRESS
+    Wr (DCFG, (Rd (DCFG) & ~(0x7fu << 3)) | ((Value & 0x7f) << 3));
+  } else if ((Req == 9) && !In) {                               // SET_CONFIGURATION
+    if ((Value & 0xff) == 1) {
+      AcmEnable ();
+    } else {
+      AcmDisable ();
+    }
+  } else if ((Req == 8) && In) {                                // GET_CONFIGURATION
+    Buf[0] = mAcmOn ? 1 : 0;
+    N      = 1;
+  } else if ((Req == 0) && In) {                                // GET_STATUS
+    Buf[0] = ((Type & 0x1f) == 0) ? 1 : 0;
+    Buf[1] = 0;
+    N      = 2;
+  } else if ((Req == 10) && In) {                               // GET_INTERFACE
+    Buf[0] = 0;
+    N      = 1;
+  } else if ((Req == 11) || (Req == 1) || (Req == 3)) {         // SET_INTERFACE, CLEAR/SET_FEATURE
+    ;
+  } else {
+    Ok = FALSE;
+  }
+
+  if (!Ok) {
+    EpCmd (EP0_OUT, CMD_SETSTALL, 0, 0, 0);
+    Ep0SetupNext ();
+    return;
+  }
+
+  if (Length == 0) {
+    mEp0State      = EP0_WAIT_STATUS;
+    mEp0StatusEp   = EP0_IN;
+    mEp0StatusType = TRB_STATUS2;
+    return;
+  }
+
+  mEp0StatusType = TRB_STATUS3;
+  mEp0State      = EP0_DATA;
+  if (In) {
+    StartTransfer (EP0_IN, MemPa (EP0_BUF_OFF), N > Length ? Length : N, TRB_DATA);
+    mEp0StatusEp = EP0_OUT;
+  } else {
+    StartTransfer (EP0_OUT, MemPa (EP0_BUF_OFF), (Length + 63) & ~63u, TRB_DATA);
+    mEp0StatusEp = EP0_IN;
+  }
+}
+
+STATIC
+VOID
+Ep0Event (
+  IN UINTN   Ep,
+  IN UINT32  Event,
+  IN UINT32  Status
+  )
+{
+  if (Event == 1) {                                             // XferComplete
+    switch (mEp0State) {
+      case EP0_SETUP:
+        Ep0Request ();
+        break;
+      case EP0_DATA:
+        if (mLineCodingOut) {
+          CopyMem (mLineCoding, mMem + EP0_BUF_OFF, sizeof (mLineCoding));
+          mLineCodingOut = FALSE;
+        }
+
+        mEp0State = EP0_WAIT_STATUS;
+        break;
+      case EP0_STATUS:
+        Ep0SetupNext ();
+        break;
+      default:
+        break;
+    }
+  } else if ((Event == 3) && ((Status & 3) == 2) && (mEp0State == EP0_WAIT_STATUS) && (Ep == mEp0StatusEp)) {
+    mEp0State = EP0_STATUS;                                     // XferNotReady for the status stage
+    StartTransfer (Ep, MemPa (EP0_BUF_OFF), 0, mEp0StatusType);
+  }
+}
+
+STATIC
+VOID
+BulkEvent (
+  IN UINTN   Ep,
+  IN UINT32  Event
+  )
+{
+  if (Event != 1) {
+    return;
+  }
+
+  if (Ep == ACM_OUT) {                                          // the host typed: dropped (for now)
+    mOutRunning = FALSE;
+  } else if (Ep == ACM_IN) {
+    if (mInZlp) {                                               // a multiple of the packet size ends with an empty one
+      mInZlp  = FALSE;
+      mInBusy = StartTransfer (ACM_IN, MemPa (IN_BUF_OFF), 0, TRB_NORMAL);
+      return;
+    }
+
+    mInBusy = FALSE;
+  }
+
+  AcmService ();
+}
+
+STATIC
+VOID
+DeviceEvent (
+  IN UINT32  Type
+  )
+{
+  switch (Type) {
+    case 0:                                                     // disconnect
+      AcmDisable ();
+      break;
+    case 1:                                                     // USB reset
+      AcmDisable ();
+      Wr (DCFG, Rd (DCFG) & ~(0x7fu << 3));
+      break;
+    case 2:                                                     // connection done
+      ConfigEp (EP0_OUT, 0, 64, TRUE, FALSE);
+      ConfigEp (EP0_IN, 0, 64, TRUE, FALSE);
+      break;
+    default:
+      break;
+  }
+}
+
+STATIC
+VOID
+EFIAPI
+Poll (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  UINT32  Count, E;
+  UINTN   Ep;
+
+  if (!mRunning) {
+    return;
+  }
+
+  Count = Rd (GEVNTCOUNT) & 0xffff;
+  while (Count >= 4) {
+    E       = *(volatile UINT32 *)(mMem + EVT_OFF + mEvtPos);
+    mEvtPos = (mEvtPos + 4) % EVT_SIZE;
+    Count  -= 4;
+    Wr (GEVNTCOUNT, 4);
+    if (E & 1) {
+      if (((E >> 1) & 0x7f) == 0) {
+        DeviceEvent ((E >> 8) & 0xf);
+      }
+    } else {
+      Ep = (E >> 1) & 0x1f;
+      if (Ep <= EP0_IN) {
+        Ep0Event (Ep, (E >> 6) & 0xf, (E >> 12) & 0xf);
+      } else {
+        BulkEvent (Ep, (E >> 6) & 0xf);
+      }
+    }
+  }
+
+  AcmService ();                                                // new log lines since the last poll
+}
+
+STATIC
+VOID
+EFIAPI
+OnExitBootServices (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  UINTN  Index;
+
+  // no DEBUG: ExitBootServices is under way. The controller off the bus and halted: no DMA into the OS's memory.
+  mRunning = FALSE;
+  Wr (DCTL, Rd (DCTL) & ~DCTL_RUN_STOP);
+  for (Index = 0; Index < 100000 && !(Rd (DSTS) & DSTS_DEVCTRLHLT); Index++) {
+  }
+}
+
+STATIC
+EFI_STATUS
+MapMmio (
+  IN UINT64  Base,
+  IN UINT64  Size
+  )
+{
+  EFI_GCD_MEMORY_SPACE_DESCRIPTOR  Desc;
+  EFI_STATUS                       Status;
+
+  Status = gDS->GetMemorySpaceDescriptor (Base, &Desc);
+  if (EFI_ERROR (Status) || (Desc.GcdMemoryType == EfiGcdMemoryTypeNonExistent)) {
+    Status = gDS->AddMemorySpace (EfiGcdMemoryTypeMemoryMappedIo, Base, Size, EFI_MEMORY_UC | EFI_MEMORY_RUNTIME);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+  }
+
+  return gDS->SetMemorySpaceAttributes (Base, Size, EFI_MEMORY_UC);
+}
+
+STATIC
+VOID
+PhyUp (
+  VOID
+  )
+{
+  ARM_SMC_ARGS  Args;
+
+  // step 3, checked only: the PMU's USB PHY control (bit 0 set: out of isolation)
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = TENSOR_SMC_PMU_SEC_REG;
+  Args.Arg1 = PMU_USB_PHY;
+  Args.Arg2 = PMU_REG_READ;
+  ArmCallSmc (&Args);
+  DEBUG ((DEBUG_WARN, "Woa64UsbSerial: PMU USB PHY control 0x%lx (%a)\n", Args.Arg0,
+          (Args.Arg0 & 1) ? "out of isolation" : "ISOLATED: the bootloader left the PHY off"));
+  DEBUG ((DEBUG_WARN, "Woa64UsbSerial: eUSB2 before: RST_CTRL 0x%x CMN_CTRL 0x%x LINKCTRL 0x%x UTMI_CTRL 0x%x\n",
+          MmioRead32 (EUSB_BASE + EUSB_RST_CTRL), MmioRead32 (EUSB_BASE + EUSB_CMN_CTRL),
+          MmioRead32 (USBCON_BASE + USBCON_LINKCTRL), MmioRead32 (USBCON_BASE + USBCON_UTMI_CTRL)));
+
+  // step 4: the link (Q-channel off, filters, a link reset, VBUS and B-session forced valid), then the eUSB2 PHY
+  ClrSet (USBCON_BASE, USBCON_LINKCTRL, 1u << 8, (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12));
+  gBS->Stall (500);
+  ClrSet (USBCON_BASE, USBCON_LINKCTRL, 0xf0, (1u << 8) | 0xf0);
+  ClrSet (USBCON_BASE, USBCON_LINK_CLKRST, 0, 1);
+  gBS->Stall (10);
+  ClrSet (USBCON_BASE, USBCON_LINK_CLKRST, 1, 0);
+  ClrSet (USBCON_BASE, USBCON_UTMI_CTRL, 0, 3);
+  ClrSet (EUSB_BASE, EUSB_RST_CTRL, 0, (1u << 0) | (1u << 1) | (1u << 4) | (1u << 5));
+  ClrSet (EUSB_BASE, EUSB_CMN_CTRL, 7u << 4, 1u << 10);
+  ClrSet (EUSB_BASE, EUSB_PLLCFG0, 0xfffu << 8, 368u << 8);     // repeater mode at 19.2 MHz
+  ClrSet (EUSB_BASE, EUSB_PLLCFG1, 0xfu << 8, 0);
+  ClrSet (EUSB_BASE, EUSB_TXTUNE, 3u << 1, 0);
+  ClrSet (EUSB_BASE, EUSB_TESTSE, 1u << 6, 0);
+  ClrSet (EUSB_BASE, EUSB_CMN_CTRL, 1u << 0, 0);
+  gBS->Stall (10);
+  ClrSet (EUSB_BASE, EUSB_RST_CTRL, 1u << 0, 0);
+  gBS->Stall (10);
+  ClrSet (EUSB_BASE, EUSB_CMN_CTRL, 0, 1u << 0);
+  gBS->Stall (3600);
+  ClrSet (EUSB_BASE, EUSB_RST_CTRL, (1u << 4) | (1u << 5), 0);
+  DEBUG ((DEBUG_WARN, "Woa64UsbSerial: eUSB2 link made: RST_CTRL 0x%x CMN_CTRL 0x%x LINKCTRL 0x%x UTMI_CTRL 0x%x\n",
+          MmioRead32 (EUSB_BASE + EUSB_RST_CTRL), MmioRead32 (EUSB_BASE + EUSB_CMN_CTRL),
+          MmioRead32 (USBCON_BASE + USBCON_LINKCTRL), MmioRead32 (USBCON_BASE + USBCON_UTMI_CTRL)));
+}
+
+STATIC
+BOOLEAN
+ControllerStart (
+  VOID
+  )
+{
+  UINTN   Index;
+  UINT32  Id = Rd (GSNPSID);
+
+  DEBUG ((DEBUG_WARN, "Woa64UsbSerial: DWC3 0x%x; DCTL 0x%x DSTS 0x%x GCTL 0x%x as found\n", Id, Rd (DCTL), Rd (DSTS),
+          Rd (GCTL)));
+  if ((Id == 0) || (Id == MAX_UINT32)) {
+    return FALSE;
+  }
+
+  Wr (DCTL, Rd (DCTL) & ~DCTL_RUN_STOP);
+  for (Index = 0; Index < 100000 && !(Rd (DSTS) & DSTS_DEVCTRLHLT); Index++) {
+    gBS->Stall (1);
+  }
+
+  Wr (DCTL, DCTL_CSFTRST);
+  for (Index = 0; Index < 100000 && (Rd (DCTL) & DCTL_CSFTRST); Index++) {
+    gBS->Stall (1);
+  }
+
+  if (Rd (DCTL) & DCTL_CSFTRST) {
+    DEBUG ((DEBUG_WARN, "Woa64UsbSerial: the controller's soft reset did not finish (the PHY's clock?): no USB log\n"));
+    return FALSE;
+  }
+
+  Wr (GCTL, (Rd (GCTL) & ~GCTL_PRTCAP_MASK) | GCTL_PRTCAP_DEVICE);
+  mEvtPos = 0;
+  Wr (GEVNTADRLO, (UINT32)MemPa (EVT_OFF));
+  Wr (GEVNTADRHI, (UINT32)(MemPa (EVT_OFF) >> 32));
+  Wr (GEVNTSIZ, GEVNTSIZ_INTMASK | EVT_SIZE);
+  Wr (GEVNTCOUNT, Rd (GEVNTCOUNT) & 0xffff);
+  Wr (DCFG, Rd (DCFG) & ~0x3ffu);                               // high speed, address 0
+  EpCmd (EP0_OUT, CMD_DEPSTARTCFG, 0, 0, 0);
+  ConfigEp (EP0_OUT, 0, 64, FALSE, TRUE);
+  ConfigEp (EP0_IN, 0, 64, FALSE, TRUE);
+  Wr (DALEPENA, (1u << EP0_OUT) | (1u << EP0_IN));
+  Wr (DEVTEN, DEVTEN_DISCONN | DEVTEN_USBRST | DEVTEN_CONNDONE);
+  mRunning = TRUE;
+  Ep0SetupNext ();
+  Wr (DCTL, Rd (DCTL) | DCTL_RUN_STOP);
+  return TRUE;
+}
+
+EFI_STATUS
+EFIAPI
+Woa64UsbSerialDxeEntry (
+  IN EFI_HANDLE        ImageHandle,
+  IN EFI_SYSTEM_TABLE  *SystemTable
+  )
+{
+  EFI_CPU_ARCH_PROTOCOL  *Cpu;
+  volatile PSTORE_ZONE   *Zone = (volatile PSTORE_ZONE *)(UINTN)PSTORE_PMSG_BASE;
+  UINT64                 El;
+  EFI_STATUS             Status;
+
+  __asm__ volatile ("mrs %0, CurrentEL" : "=r" (El));
+  DEBUG ((DEBUG_WARN, "Woa64UsbSerial: the firmware runs at EL%lu\n", (El >> 2) & 3));
+
+  if (EFI_ERROR (MapMmio (DWC3_BASE, DWC3_SIZE)) || EFI_ERROR (MapMmio (USBCON_BASE, 0x1000)) ||
+      EFI_ERROR (MapMmio (EUSB_BASE, 0x1000)))
+  {
+    DEBUG ((DEBUG_WARN, "Woa64UsbSerial: cannot map the USB registers: no USB log\n"));
+    return EFI_SUCCESS;
+  }
+
+  // the controller's memory, uncached (below 4 GiB, as the rest of the firmware's)
+  mMem = AllocateAlignedPages (EFI_SIZE_TO_PAGES (MEM_SIZE), SIZE_64KB);
+  Status = gBS->LocateProtocol (&gEfiCpuArchProtocolGuid, NULL, (VOID **)&Cpu);
+  if ((mMem == NULL) || EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_WARN, "Woa64UsbSerial: no memory for the controller: no USB log\n"));
+    return EFI_SUCCESS;
+  }
+
+  ZeroMem (mMem, MEM_SIZE);
+  WriteBackInvalidateDataCacheRange (mMem, MEM_SIZE);
+  Status = Cpu->SetMemoryAttributes (Cpu, (EFI_PHYSICAL_ADDRESS)(UINTN)mMem, MEM_SIZE, EFI_MEMORY_UC);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_WARN, "Woa64UsbSerial: cannot make the controller's memory uncached (%r): no USB log\n", Status));
+    return EFI_SUCCESS;
+  }
+
+  // the log from its first line: the oldest byte the ring still holds
+  mLogCursor = ((Zone->Signature == PSTORE_SIGNATURE) && (Zone->Start < PSTORE_DATA_SIZE)) ?
+               (Zone->Start + PSTORE_DATA_SIZE - Zone->Size) % PSTORE_DATA_SIZE : 0;
+
+  PhyUp ();
+  if (!ControllerStart ()) {
+    return EFI_SUCCESS;
+  }
+
+  gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, Poll, NULL, &mPollEvent);
+  gBS->SetTimer (mPollEvent, TimerPeriodic, POLL_100NS);
+  gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_NOTIFY, OnExitBootServices, NULL, &gEfiEventExitBootServicesGuid,
+                      &mExitEvent);
+  DEBUG ((DEBUG_WARN, "Woa64UsbSerial: running as 1209:0001 \"AkiWP woa64 firmware log\" (CDC-ACM), memory at 0x%p\n",
+          mMem));
+  return EFI_SUCCESS;
+}

@@ -39,7 +39,7 @@
   INF akitawoa64Pkg/Drivers/Woa64ConsoleDxe/Woa64ConsoleDxe.inf
   INF akitawoa64Pkg/Drivers/Woa64WatchdogDxe/Woa64WatchdogDxe.inf
 !if $(WOA64_USB_LOG) == TRUE
-  INF akitawoa64Pkg/Drivers/Woa64UsbProbeDxe/Woa64UsbProbeDxe.inf
+  INF akitawoa64Pkg/Drivers/Woa64UsbSerialDxe/Woa64UsbSerialDxe.inf
 !endif
   INF MdeModulePkg/Universal/SerialDxe/SerialDxe.inf
   INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
