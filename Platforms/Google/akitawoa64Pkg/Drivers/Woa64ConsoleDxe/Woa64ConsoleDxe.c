@@ -81,7 +81,7 @@ Woa64ConsoleDxeEntry (
   Out = EfiBootManagerUpdateConsoleVariable (ConOut, Serial, NULL);
   Err = EfiBootManagerUpdateConsoleVariable (ErrOut, Serial, NULL);
   In  = EfiBootManagerUpdateConsoleVariable (ConIn, Serial, NULL);
-  DEBUG ((DEBUG_INFO, "Woa64Console: serial console added to ConOut (%r), ErrOut (%r), ConIn (%r): console text goes to pstore too\n",
+  DEBUG ((DEBUG_WARN, "Woa64Console: serial console added to ConOut (%r), ErrOut (%r), ConIn (%r): console text goes to pstore too\n",
           Out, Err, In));
   return EFI_SUCCESS;
 }

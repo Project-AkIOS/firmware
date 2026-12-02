@@ -1,0 +1,33 @@
+##
+#  Keeps the CPU clusters' watchdogs from resetting the phone while the woa64 firmware and its boot applications run,
+#  on a time budget so the bootloader's watchdog stays a failsafe; one reload at ExitBootServices.
+#
+#  Copyright (c) 2026, AkIOS contributors.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010019
+  BASE_NAME      = Woa64WatchdogDxe
+  FILE_GUID      = 8B2F4D61-1C7E-4A93-9E05-3D6A7C21F4B8
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 0.1
+  ENTRY_POINT    = Woa64WatchdogDxeEntry
+
+[Sources]
+  Woa64WatchdogDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  DebugLib
+  IoLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Guids]
+  gEfiEventExitBootServicesGuid   ## CONSUMES
+
+[Depex]
+  gEfiTimerArchProtocolGuid

@@ -37,5 +37,6 @@
   INF FatPkg/EnhancedFatDxe/Fat.inf
   INF akitaPkg/Drivers/AkitaSlotDxe/AkitaSlotDxe.inf
   INF akitawoa64Pkg/Drivers/Woa64ConsoleDxe/Woa64ConsoleDxe.inf
+  INF akitawoa64Pkg/Drivers/Woa64WatchdogDxe/Woa64WatchdogDxe.inf
   INF MdeModulePkg/Universal/SerialDxe/SerialDxe.inf
   INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf

@@ -83,6 +83,7 @@
   akitaPkg/Drivers/AkitaSlotDxe/AkitaSlotDxe.inf
   # Windows on ARM64 (woa64) drivers (akitawoa64Pkg only)
   akitawoa64Pkg/Drivers/Woa64ConsoleDxe/Woa64ConsoleDxe.inf
+  akitawoa64Pkg/Drivers/Woa64WatchdogDxe/Woa64WatchdogDxe.inf
   # an EFI serial port over the serial library (the pstore log): applications' serial output lands there too
   MdeModulePkg/Universal/SerialDxe/SerialDxe.inf
   MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf
