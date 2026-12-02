@@ -9,7 +9,7 @@ python3 mkacpi.py
 iasl -p DSDT -we DSDT.asl >/dev/null
 echo "DSDT.aml  $(stat -c %s DSDT.aml) bytes"
 tmp=$(mktemp -d)
-for t in FACP APIC GTDT PPTT DSDT; do
+for t in FACP APIC GTDT PPTT WDAT DSDT; do
   cp $t.aml "$tmp/$t.dat"
   ( cd "$tmp" && iasl -d $t.dat >/dev/null 2>"$t.err" ) || { cat "$tmp/$t.err"; exit 1; }
   if grep -q -i 'error\|invalid\|warning' "$tmp/$t.dsl"; then grep -n -i 'error\|invalid\|warning' "$tmp/$t.dsl"; exit 1; fi

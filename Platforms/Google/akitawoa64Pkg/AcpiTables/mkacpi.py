@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The woa64 firmware's static ACPI tables for the Pixel 8a (akita, Tensor G3 "zuma"), as binaries.
 
-Writes FACP.aml, APIC.aml, GTDT.aml and PPTT.aml next to this script (DSDT.asl is compiled by iasl:
+Writes FACP.aml, APIC.aml, GTDT.aml, PPTT.aml and WDAT.aml next to this script (DSDT.asl is compiled by iasl:
 build.sh). The values are akita's, from its Android device tree:
 
   CPUs        9 in one cluster (DSU), MPIDR Aff1 0..8 (0x000..0x800): cores 0-3 Cortex-A510, 4-7 Cortex-A715, 8 Cortex-X3
@@ -11,6 +11,7 @@ build.sh). The values are akita's, from its Android device tree:
   arch timer  24.576 MHz; secure physical PPI 13 (INTID 29), non-secure physical 14 (30), virtual 11 (27),
               hypervisor 10 (26)
   PMU         PPI 7 (INTID 23)
+  watchdog    CL0 Samsung WDT at 0x10060000 (WDAT: the OS may run it; CL1 is not described)
 
 The layouts are ACPI 5.1/6.0's (FADT revision 5.1, MADT revision 3 with 80-byte GICC entries, GTDT revision 2,
 PPTT revision 1; no FACS: hardware-reduced ACPI on ARM has none, FIRMWARE_CTRL must stay 0): the generation Windows 10 Mobile's ARM64 builds (2016) were made for. Checksums are computed here;
@@ -110,9 +111,43 @@ def pptt():
     return table(b'PPTT', 1, body)
 
 
+# the CPU cluster 0 watchdog (Samsung WDT, watchdog_cl0@10060000): WTCON (bit 5 counting, bit 0 reset output),
+# WTDAT (reload value), WTCNT (counter). About 1.09 counts per ms with the bootloader's prescaler (0xFFAF ~ 60 s).
+WDT_BASE = 0x10060000
+WTCON, WTDAT, WTCNT = WDT_BASE + 0x0, WDT_BASE + 0x4, WDT_BASE + 0x8
+READ_VALUE, READ_COUNTDOWN, WRITE_VALUE, WRITE_COUNTDOWN, PRESERVE = 0x0, 0x1, 0x2, 0x3, 0x80
+
+
+def wdat():
+    def entry(action, flags, addr, value, mask):
+        return struct.pack('<BBH', action, flags, 0) + gas(0, 32, 0, 3, addr) + struct.pack('<II', value, mask)
+    entries = [
+        entry(0x01, WRITE_VALUE, WTCNT, 0xFFFF, 0xFFFF),                # RESET: the counter to its maximum
+        entry(0x04, READ_COUNTDOWN, WTCNT, 0, 0xFFFF),                  # QUERY_CURRENT_COUNTDOWN_PERIOD
+        entry(0x05, READ_COUNTDOWN, WTDAT, 0, 0xFFFF),                  # QUERY_COUNTDOWN_PERIOD
+        entry(0x06, WRITE_COUNTDOWN, WTDAT, 0, 0xFFFF),                 # SET_COUNTDOWN_PERIOD: reload value...
+        entry(0x06, WRITE_COUNTDOWN, WTCNT, 0, 0xFFFF),                 # ... and the counter
+        entry(0x08, READ_VALUE, WTCON, 0x20, 0x20),                     # QUERY_RUNNING_STATE: counting
+        entry(0x09, WRITE_VALUE | PRESERVE, WTCON, 0x20, 0x20),         # SET_RUNNING_STATE
+        entry(0x0A, READ_VALUE, WTCON, 0x00, 0x20),                     # QUERY_STOPPED_STATE
+        entry(0x0B, WRITE_VALUE | PRESERVE, WTCON, 0x00, 0x20),         # SET_STOPPED_STATE
+        entry(0x10, READ_VALUE, WTCON, 0x01, 0x01),                     # QUERY_REBOOT: reset output on
+        entry(0x11, WRITE_VALUE | PRESERVE, WTCON, 0x01, 0x01),         # SET_REBOOT
+    ]
+    body = struct.pack('<IHBBB3sIIIB3sI',
+                       32,                      # watchdog header length
+                       0xFF, 0xFF, 0xFF, 0xFF,  # not a PCI device
+                       b'\0' * 3,
+                       1,                       # timer period: ~1 ms per count (0.92 ms measured)
+                       0xFFFF, 0x0100,          # max / min count
+                       0x01, b'\0' * 3,         # enabled
+                       len(entries))
+    return table(b'WDAT', 1, body + b''.join(entries))
+
+
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
-    for name, data in (('FACP', facp()), ('APIC', apic()), ('GTDT', gtdt()), ('PPTT', pptt())):
+    for name, data in (('FACP', facp()), ('APIC', apic()), ('GTDT', gtdt()), ('PPTT', pptt()), ('WDAT', wdat())):
         with open(os.path.join(here, name + '.aml'), 'wb') as f:
             f.write(data)
         print('%s.aml  %4d bytes' % (name, len(data)))
