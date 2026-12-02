@@ -1,0 +1,31 @@
+##
+#  The woa64 firmware's clock: PcdWoa64RtcBase (WOA64_RTC_BASE, Unix seconds) plus the architectural counter's time;
+#  SetTime kept as an offset until the next boot.
+#
+#  Copyright (c) 2026, AkIOS contributors.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010019
+  BASE_NAME      = Woa64RtcLib
+  FILE_GUID      = A47C1E32-58D9-4B6A-8F03-2E91D6B5C784
+  MODULE_TYPE    = BASE
+  VERSION_STRING = 0.1
+  LIBRARY_CLASS  = RealTimeClockLib
+
+[Sources]
+  Woa64RtcLib.c
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  MdePkg/MdePkg.dec
+  akitawoa64Pkg/akitawoa64.dec
+
+[LibraryClasses]
+  ArmGenericTimerCounterLib
+  PcdLib
+
+[FixedPcd]
+  gAkitawoa64PkgTokenSpaceGuid.PcdWoa64RtcBase

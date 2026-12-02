@@ -1,0 +1,19 @@
+##
+#  akitawoa64Pkg: the Windows on ARM64 (woa64) build of the Pixel 8a firmware.
+#
+#  Copyright (c) 2026, AkIOS contributors.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  DEC_SPECIFICATION = 0x00010005
+  PACKAGE_NAME      = akitawoa64Pkg
+  PACKAGE_GUID      = 9C3E5B71-2A84-4D6F-B1E0-73F2A9C4D815
+  PACKAGE_VERSION   = 0.1
+
+[Guids]
+  gAkitawoa64PkgTokenSpaceGuid = { 0x4e8b2c17, 0x6d3a, 0x4f91, { 0xa5, 0x2c, 0x8e, 0x07, 0xb3, 0x61, 0xd9, 0x4f } }
+
+[PcdsFixedAtBuild]
+  # the clock's base, in Unix seconds (Woa64RtcLib): set from WOA64_RTC_BASE in akitawoa64.dsc
+  gAkitawoa64PkgTokenSpaceGuid.PcdWoa64RtcBase|1472731200|UINT64|0x00000001

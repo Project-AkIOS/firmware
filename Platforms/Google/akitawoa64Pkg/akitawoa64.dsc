@@ -33,6 +33,9 @@
   #   WOA64_USB_LOG: the firmware log over USB (a CDC-ACM serial port; phase A: until ExitBootServices)
   #
   DEFINE WOA64_USB_LOG           = TRUE
+  #   WOA64_RTC_BASE: the firmware clock's date at counter 0, Unix seconds (Woa64RtcLib); 1472731200 = 2016-09-01
+  #   12:00:00 UTC, inside the 14901 build's development certificate (2015-10-28 to 2017-01-28)
+  DEFINE WOA64_RTC_BASE          = 1472731200
 
 
 !include ZumaPkg/ZumaPkg.dsc.inc
@@ -65,11 +68,16 @@
   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight|2400
   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth|32
 
+[PcdsFixedAtBuild]
+  gAkitawoa64PkgTokenSpaceGuid.PcdWoa64RtcBase|$(WOA64_RTC_BASE)
+
 [LibraryClasses]
   #
   # Memory Libraries
   #
   MemoryMapLib|akitaPkg/Library/MemoryMapLib/MemoryMapLib.inf
+  # the clock: a 2016 date (WOA64_RTC_BASE) plus the arch counter, in place of SiliciumPkg's null library
+  RealTimeClockLib|akitawoa64Pkg/Library/Woa64RtcLib/Woa64RtcLib.inf
 
   #
   # Storage Libraries (EDK2's SCSI bus and disk drivers, over the UFS pass-through)
