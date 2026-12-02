@@ -98,6 +98,18 @@
   # Windows on ARM64 (woa64) drivers (akitawoa64Pkg only)
   akitawoa64Pkg/Drivers/Woa64ConsoleDxe/Woa64ConsoleDxe.inf
   akitawoa64Pkg/Drivers/Woa64WatchdogDxe/Woa64WatchdogDxe.inf
+  # bring-up tool (not in the firmware volume): the ACPI tables as installed, run from the ESP
+  ShellPkg/Application/AcpiViewApp/AcpiViewApp.inf {
+    <LibraryClasses>
+      AcpiViewCommandLib|ShellPkg/Library/UefiShellAcpiViewCommandLib/UefiShellAcpiViewCommandLib.inf
+      ShellLib|ShellPkg/Library/UefiShellLib/UefiShellLib.inf
+      ShellCommandLib|ShellPkg/Library/UefiShellCommandLib/UefiShellCommandLib.inf
+      HandleParsingLib|ShellPkg/Library/UefiHandleParsingLib/UefiHandleParsingLib.inf
+      FileHandleLib|MdePkg/Library/UefiFileHandleLib/UefiFileHandleLib.inf
+      SortLib|MdeModulePkg/Library/UefiSortLib/UefiSortLib.inf
+      OrderedCollectionLib|MdePkg/Library/BaseOrderedCollectionRedBlackTreeLib/BaseOrderedCollectionRedBlackTreeLib.inf
+      BcfgCommandLib|ShellPkg/Library/UefiShellBcfgCommandLib/UefiShellBcfgCommandLib.inf
+  }
 !if $(WOA64_USB_LOG) == TRUE
   akitawoa64Pkg/Drivers/Woa64UsbSerialDxe/Woa64UsbSerialDxe.inf
 !endif
