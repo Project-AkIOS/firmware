@@ -8,14 +8,14 @@
 
 [Defines]
   INF_VERSION    = 0x00010019
-  BASE_NAME      = WoaConsoleDxe
+  BASE_NAME      = Woa64ConsoleDxe
   FILE_GUID      = 6D12A9F5-F0C6-419B-A97C-0628A1BCEF18
   MODULE_TYPE    = DXE_DRIVER
   VERSION_STRING = 0.1
-  ENTRY_POINT    = WoaConsoleDxeEntry
+  ENTRY_POINT    = Woa64ConsoleDxeEntry
 
 [Sources]
-  WoaConsoleDxe.c
+  Woa64ConsoleDxe.c
 
 [Packages]
   MdePkg/MdePkg.dec

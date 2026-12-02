@@ -24,10 +24,10 @@ from edk2toollib.utility_functions import RunCmd
 #                                Common Configuration                                     #
 # ####################################################################################### #
 class CommonPlatform ():
-    PackagesSupported = ("akitawoaPkg")
+    PackagesSupported = ("akitawoa64Pkg")
     ArchSupported = ("AARCH64")
     TargetsSupported = ("DEBUG", "RELEASE")
-    Scopes = ('akitawoa', 'gcc_aarch64_linux', 'edk2-build')
+    Scopes = ('akitawoa64', 'gcc_aarch64_linux', 'edk2-build')
     WorkspaceRoot = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     PackagesPath = (
         "Platforms/Google",
@@ -98,10 +98,10 @@ class SettingsManager (UpdateSettingsManager, SetupSettingsManager, PrEvalSettin
         return build_these_packages
 
     def GetPlatformDscAndConfig (self) -> tuple:
-        return ("akitawoaPkg/akitawoa.dsc", {})
+        return ("akitawoa64Pkg/akitawoa64.dsc", {})
 
     def GetName (self):
-        return "akitawoa"
+        return "akitawoa64"
 
     def GetPackagesPath (self):
         return CommonPlatform.PackagesPath
@@ -135,7 +135,7 @@ class PlatformBuilder (UefiBuilder, BuildSettingsManager):
         return CommonPlatform.Scopes
 
     def GetName (self):
-        return "akitawoaPkg"
+        return "akitawoa64Pkg"
 
     def GetLoggingLevel (self, loggerType):
         return logging.INFO
@@ -144,8 +144,8 @@ class PlatformBuilder (UefiBuilder, BuildSettingsManager):
     def SetPlatformEnv (self):
         logging.debug ("PlatformBuilder SetPlatformEnv")
 
-        self.env.SetValue ("PRODUCT_NAME", "akitawoa", "Platform Hardcoded")
-        self.env.SetValue ("ACTIVE_PLATFORM", "akitawoaPkg/akitawoa.dsc", "Platform Hardcoded")
+        self.env.SetValue ("PRODUCT_NAME", "akitawoa64", "Platform Hardcoded")
+        self.env.SetValue ("ACTIVE_PLATFORM", "akitawoa64Pkg/akitawoa64.dsc", "Platform Hardcoded")
         self.env.SetValue ("TARGET_ARCH", "AARCH64", "Platform Hardcoded")
         self.env.SetValue ("TOOL_CHAIN_TAG", "CLANGPDB", "set default to clangpdb")
         self.env.SetValue ("EMPTY_DRIVE", "FALSE", "Default to false")

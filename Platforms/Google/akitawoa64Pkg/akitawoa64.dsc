@@ -1,6 +1,6 @@
 ##
-#  akitawoaPkg: the Windows-on-ARM build of the Pixel 8a firmware. Same phone and SoC as akitaPkg (whose drivers
-#  and libraries it references), plus the Woa* drivers Windows needs. iOS builds use akitaPkg and never see these.
+#  akitawoa64Pkg: the Windows on ARM64 (woa64) build of the Pixel 8a firmware. Same phone and SoC as akitaPkg (whose drivers
+#  and libraries it references), plus the Woa64* drivers Windows needs. iOS builds use akitaPkg and never see these.
 #  Copyright (c) 2011 - 2022, ARM Limited. All rights reserved.
 #  Copyright (c) 2014, Linaro Limited. All rights reserved.
 #  Copyright (c) 2015 - 2020, Intel Corporation. All rights reserved.
@@ -17,15 +17,15 @@
 #
 ################################################################################
 [Defines]
-  PLATFORM_NAME                  = akitawoa
+  PLATFORM_NAME                  = akitawoa64
   PLATFORM_GUID                  = D69CBF8F-10AA-4971-A694-D77933116CEE
   PLATFORM_VERSION               = 0.1
   DSC_SPECIFICATION              = 0x00010005
-  OUTPUT_DIRECTORY               = Build/akitawoaPkg
+  OUTPUT_DIRECTORY               = Build/akitawoa64Pkg
   SUPPORTED_ARCHITECTURES        = AARCH64
   BUILD_TARGETS                  = RELEASE|DEBUG
   SKUID_IDENTIFIER               = DEFAULT
-  FLASH_DEFINITION               = akitawoaPkg/akitawoa.fdf
+  FLASH_DEFINITION               = akitawoa64Pkg/akitawoa64.fdf
   USE_CUSTOM_DISPLAY_DRIVER      = 0
 
 
@@ -81,8 +81,8 @@
   #
   ZumaPkg/Drivers/ZumaUfsDxe/ZumaUfsDxe.inf
   akitaPkg/Drivers/AkitaSlotDxe/AkitaSlotDxe.inf
-  # Windows-on-ARM drivers (akitawoaPkg only)
-  akitawoaPkg/Drivers/WoaConsoleDxe/WoaConsoleDxe.inf
+  # Windows on ARM64 (woa64) drivers (akitawoa64Pkg only)
+  akitawoa64Pkg/Drivers/Woa64ConsoleDxe/Woa64ConsoleDxe.inf
   # an EFI serial port over the serial library (the pstore log): applications' serial output lands there too
   MdeModulePkg/Universal/SerialDxe/SerialDxe.inf
   MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf

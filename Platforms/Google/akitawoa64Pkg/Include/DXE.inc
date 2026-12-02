@@ -36,6 +36,6 @@
   INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
   INF FatPkg/EnhancedFatDxe/Fat.inf
   INF akitaPkg/Drivers/AkitaSlotDxe/AkitaSlotDxe.inf
-  INF akitawoaPkg/Drivers/WoaConsoleDxe/WoaConsoleDxe.inf
+  INF akitawoa64Pkg/Drivers/Woa64ConsoleDxe/Woa64ConsoleDxe.inf
   INF MdeModulePkg/Universal/SerialDxe/SerialDxe.inf
   INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf

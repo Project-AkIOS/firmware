@@ -62,7 +62,7 @@ FindSerialConsole (
 
 EFI_STATUS
 EFIAPI
-WoaConsoleDxeEntry (
+Woa64ConsoleDxeEntry (
   IN EFI_HANDLE        ImageHandle,
   IN EFI_SYSTEM_TABLE  *SystemTable
   )
@@ -74,14 +74,14 @@ WoaConsoleDxeEntry (
 
   Serial = FindSerialConsole ();
   if (Serial == NULL) {
-    DEBUG ((DEBUG_WARN, "WoaConsole: no serial text console found: console stays on the display only\n"));
+    DEBUG ((DEBUG_WARN, "Woa64Console: no serial text console found: console stays on the display only\n"));
     return EFI_SUCCESS;
   }
 
   Out = EfiBootManagerUpdateConsoleVariable (ConOut, Serial, NULL);
   Err = EfiBootManagerUpdateConsoleVariable (ErrOut, Serial, NULL);
   In  = EfiBootManagerUpdateConsoleVariable (ConIn, Serial, NULL);
-  DEBUG ((DEBUG_INFO, "WoaConsole: serial console added to ConOut (%r), ErrOut (%r), ConIn (%r): console text goes to pstore too\n",
+  DEBUG ((DEBUG_INFO, "Woa64Console: serial console added to ConOut (%r), ErrOut (%r), ConIn (%r): console text goes to pstore too\n",
           Out, Err, In));
   return EFI_SUCCESS;
 }
