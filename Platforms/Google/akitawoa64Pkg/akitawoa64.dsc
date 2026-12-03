@@ -104,6 +104,7 @@
   # Windows on ARM64 (woa64) drivers (akitawoa64Pkg only)
   akitawoa64Pkg/Drivers/Woa64ConsoleDxe/Woa64ConsoleDxe.inf
   akitawoa64Pkg/Drivers/Woa64WatchdogDxe/Woa64WatchdogDxe.inf
+  akitawoa64Pkg/Drivers/Woa64RngDxe/Woa64RngDxe.inf
   # bring-up tool (not in the firmware volume): the ACPI tables as installed, run from the ESP
   ShellPkg/Application/AcpiViewApp/AcpiViewApp.inf {
     <LibraryClasses>

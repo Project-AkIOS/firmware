@@ -1,0 +1,38 @@
+##
+#  EFI_RNG_PROTOCOL from the secure firmware's Arm SMCCC TRNG (Windows' boot applications need an RNG protocol).
+#
+#  Copyright (c) 2026, AkIOS contributors.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010019
+  BASE_NAME      = Woa64RngDxe
+  FILE_GUID      = 9D4B7E21-3C68-4F0A-B5E2-18A6C0F47D93
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 0.1
+  ENTRY_POINT    = Woa64RngDxeEntry
+
+[Sources]
+  Woa64RngDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  ArmPkg/ArmPkg.dec
+
+[LibraryClasses]
+  ArmSmcLib
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEfiRngProtocolGuid     ## PRODUCES
+
+[Guids]
+  gEfiRngAlgorithmRaw     ## PRODUCES
+
+[Depex]
+  TRUE
