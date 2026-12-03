@@ -158,6 +158,17 @@ FindDumpPartition (
   EFI_BLOCK_IO_PROTOCOL        *BlockIo;
 
   BlockIo = NULL;
+
+  // at ReadyToBoot BDS has connected only the boot option's device path: connect everything (twice: the partition
+  // driver binds to the SCSI disks the first round creates), so every GPT partition of every LUN has its handle
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (AllHandles, NULL, NULL, &Count, &Handles))) {
+    for (Index = 0; Index < Count; Index++) {
+      gBS->ConnectController (Handles[Index], NULL, NULL, TRUE);
+    }
+
+    FreePool (Handles);
+  }
+
   if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiPartitionInfoProtocolGuid, NULL, &Count, &Handles))) {
     return NULL;
   }

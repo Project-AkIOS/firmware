@@ -18,6 +18,7 @@
 
 #include <Uefi.h>
 #include <Guid/EventGroup.h>
+#include <Protocol/MemoryAttribute.h>
 #include <Library/ArmSmcLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
@@ -89,6 +90,24 @@ ResetTypeName (
   }
 }
 
+STATIC EFI_MEMORY_ATTRIBUTE_PROTOCOL  *mMemAttr;
+
+STATIC
+BOOLEAN
+PageReadable (
+  IN UINTN  Page
+  )
+{
+  UINT64  Attributes;
+
+  if (mMemAttr == NULL) {
+    return FALSE;   // can't tell: don't walk at all
+  }
+
+  return !EFI_ERROR (mMemAttr->GetMemoryAttributes (mMemAttr, Page, SIZE_4KB, &Attributes)) &&
+         ((Attributes & EFI_MEMORY_RP) == 0);
+}
+
 //
 // The PE image holding Address: walk back page by page to an "MZ" header whose PE header covers Address.
 // Logs base, offset, TimeDateStamp and SizeOfImage (enough to match the file on disk).
@@ -106,8 +125,17 @@ LogImageOf (
   UINT32  Pe;
   UINT32  Size;
 
+  if (mMemAttr == NULL) {
+    gBS->LocateProtocol (&gEfiMemoryAttributeProtocolGuid, NULL, (VOID **)&mMemAttr);
+  }
+
   Page = Address & ~(UINTN)(SIZE_4KB - 1);
   for (Steps = 0; Steps < 4096 && Page >= SIZE_4KB; Steps++, Page -= SIZE_4KB) {
+    // never touch an unmapped / read-protected page (a stack guard below a stack address faulted here once)
+    if (!PageReadable (Page)) {
+      break;
+    }
+
     P = (UINT8 *)Page;
     if ((P[0] != 'M') || (P[1] != 'Z')) {
       continue;

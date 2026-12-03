@@ -36,6 +36,7 @@
   gEfiEventReadyToBootGuid              ## CONSUMES
 
 [Protocols]
+  gEfiMemoryAttributeProtocolGuid   ## CONSUMES (is a page mapped)
   gEfiResetArchProtocolGuid             ## CONSUMES (depex: gRT->ResetSystem is the real one)
 
 [Depex]
