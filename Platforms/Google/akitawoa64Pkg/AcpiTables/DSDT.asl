@@ -27,6 +27,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "AKIOS ", "AKITAWOA", 0x00000002)
         Device (UFS0)
         {
             Name (_HID, "AKWP0001")
+            Name (_CLS, Package () { 0x01, 0x09, 0x01 })  // mass storage / UFS / UFSHCI: ACPI\CC_010901, storufs
             Name (_UID, 0)
             Name (_CCA, 0)                      // not cache-coherent
             Name (_CRS, ResourceTemplate ()
