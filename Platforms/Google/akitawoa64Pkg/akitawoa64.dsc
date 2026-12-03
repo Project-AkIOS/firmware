@@ -39,6 +39,9 @@
   #   WOA64_POSTMORTEM: bring-up post-mortem image: dump RAM to ios_data at ReadyToBoot, log ntoskrnl's
   #   KiBugCheckData, reset; boots no OS. FALSE for the normal image (tools: build it as a separate image)
   DEFINE WOA64_POSTMORTEM        = FALSE
+  #   WOA64_RESET_TO_FASTBOOT: bring-up: set the reboot mode to "bootloader" before ExitBootServices, so a
+  #   reset after the hand-off stops in fastboot with RAM intact (for the post-mortem image)
+  DEFINE WOA64_RESET_TO_FASTBOOT = TRUE
 
 
 !include ZumaPkg/ZumaPkg.dsc.inc
@@ -118,6 +121,9 @@
 !endif
 !if $(WOA64_POSTMORTEM) == TRUE
   akitawoa64Pkg/Drivers/Woa64PostMortemDxe/Woa64PostMortemDxe.inf
+!endif
+!if $(WOA64_RESET_TO_FASTBOOT) == TRUE
+  akitawoa64Pkg/Drivers/Woa64RebootModeDxe/Woa64RebootModeDxe.inf
 !endif
   # an EFI serial port over the serial library (the pstore log): applications' serial output lands there too
   MdeModulePkg/Universal/SerialDxe/SerialDxe.inf

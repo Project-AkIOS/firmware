@@ -1,0 +1,35 @@
+##
+#  Bring-up: sets the bootloader's reboot mode to "bootloader" just before ExitBootServices, so a reset after the
+#  hand-off to the OS lands in fastboot with DRAM intact. Built only with WOA64_RESET_TO_FASTBOOT = TRUE.
+#
+#  Copyright (c) 2026, AkIOS contributors.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010019
+  BASE_NAME      = Woa64RebootModeDxe
+  FILE_GUID      = 5A0E2C93-7F41-4B6D-8E1A-C4F39D2B6E07
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 0.1
+  ENTRY_POINT    = Woa64RebootModeDxeEntry
+
+[Sources]
+  Woa64RebootModeDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  ArmPkg/ArmPkg.dec
+
+[LibraryClasses]
+  ArmSmcLib
+  BaseMemoryLib
+  DebugLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Guids]
+  gEfiEventBeforeExitBootServicesGuid   ## CONSUMES
+
+[Depex]
+  TRUE
