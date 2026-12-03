@@ -33,6 +33,7 @@
 [Guids]
   gEfiEventBeforeExitBootServicesGuid   ## CONSUMES
   gEfiEventExitBootServicesGuid         ## CONSUMES
+  gEfiEventReadyToBootGuid              ## CONSUMES
 
 [Protocols]
   gEfiResetArchProtocolGuid             ## CONSUMES (depex: gRT->ResetSystem is the real one)

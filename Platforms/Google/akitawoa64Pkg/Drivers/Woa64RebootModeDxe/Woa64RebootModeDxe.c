@@ -192,6 +192,82 @@ LoggingResetSystem (
   mOriginalResetSystem (ResetType, ResetStatus, DataSize, ResetData);
 }
 
+//
+// Variable services as the boot applications see them (from ReadyToBoot to ExitBootServices): every call logged
+// with name, attributes, size and status. Bring-up: mobilestartup gives up (resets) when one of its steps fails.
+//
+STATIC EFI_GET_VARIABLE  mOriginalGetVariable;
+STATIC EFI_SET_VARIABLE  mOriginalSetVariable;
+STATIC BOOLEAN           mTraceVariables;
+
+STATIC
+EFI_STATUS
+EFIAPI
+TracingGetVariable (
+  IN     CHAR16    *VariableName,
+  IN     EFI_GUID  *VendorGuid,
+  OUT    UINT32    *Attributes OPTIONAL,
+  IN OUT UINTN     *DataSize,
+  OUT    VOID      *Data OPTIONAL
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       Asked;
+
+  Asked  = (DataSize != NULL) ? *DataSize : 0;
+  Status = mOriginalGetVariable (VariableName, VendorGuid, Attributes, DataSize, Data);
+  if (mTraceVariables && !mBootServicesGone) {
+    DEBUG ((DEBUG_WARN, "Woa64RebootMode: GetVariable(%s, %g, buffer %lu) = %r, size %lu\n", VariableName, VendorGuid,
+            (UINT64)Asked, Status, (UINT64)((DataSize != NULL) ? *DataSize : 0)));
+  }
+
+  return Status;
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+TracingSetVariable (
+  IN CHAR16    *VariableName,
+  IN EFI_GUID  *VendorGuid,
+  IN UINT32    Attributes,
+  IN UINTN     DataSize,
+  IN VOID      *Data
+  )
+{
+  EFI_STATUS  Status;
+
+  Status = mOriginalSetVariable (VariableName, VendorGuid, Attributes, DataSize, Data);
+  if (mTraceVariables && !mBootServicesGone) {
+    DEBUG ((DEBUG_WARN, "Woa64RebootMode: SetVariable(%s, %g, attr 0x%x, size %lu) = %r\n", VariableName, VendorGuid,
+            Attributes, (UINT64)DataSize, Status));
+  }
+
+  return Status;
+}
+
+STATIC
+VOID
+EFIAPI
+OnReadyToBoot (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  // wrapped here, not at entry: the variable architectural protocol is installed by then
+  if (mOriginalGetVariable == NULL) {
+    mOriginalGetVariable = gRT->GetVariable;
+    mOriginalSetVariable = gRT->SetVariable;
+    gRT->GetVariable     = TracingGetVariable;
+    gRT->SetVariable     = TracingSetVariable;
+    gRT->Hdr.CRC32       = 0;
+    gBS->CalculateCrc32 (gRT, gRT->Hdr.HeaderSize, &gRT->Hdr.CRC32);
+  }
+
+  mTraceVariables = TRUE;
+  DEBUG ((DEBUG_WARN, "Woa64RebootMode: ReadyToBoot: tracing variable services until ExitBootServices\n"));
+}
+
 STATIC
 VOID
 EFIAPI
@@ -221,6 +297,7 @@ Woa64RebootModeDxeEntry (
   gRT->Hdr.CRC32          = 0;
   gBS->CalculateCrc32 (gRT, gRT->Hdr.HeaderSize, &gRT->Hdr.CRC32);
   gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_NOTIFY, OnExitBootServices, NULL, &gEfiEventExitBootServicesGuid, &Event);
+  gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, OnReadyToBoot, NULL, &gEfiEventReadyToBootGuid, &Event);
 
   return gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, OnBeforeExitBootServices, NULL,
                              &gEfiEventBeforeExitBootServicesGuid, &mBeforeExitBootServicesEvent);
