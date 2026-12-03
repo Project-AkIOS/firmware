@@ -10,7 +10,7 @@
      write it): block 0 is a header ("AKWPDUMP", then { base, length, first block } per range), data from block 1;
   3. resets the phone (cold), so it comes back in Android, where the dump is read from the partition.
   The memory this firmware itself occupies is lost, the rest is what the dead OS left. The watchdogs are reloaded by
-  hand while dumping (this runs at TPL_CALLBACK, above Woa64WatchdogDxe's kick timer).
+  hand while dumping (the timer that kicks them may not get to run while this callback is busy).
 
   Only woa64's firmware (akitawoa64Pkg) has this driver, and only when WOA64_POSTMORTEM is TRUE.
 
@@ -244,6 +244,11 @@ OnReadyToBoot (
   EFI_STATUS                       Status;
 
   gBS->CloseEvent (Event);
+
+  // This callback never returns (it resets), so drop from TPL_CALLBACK to TPL_APPLICATION: the protocol-notify
+  // callbacks that connecting the partitions triggers (ZumaUfsDxe builds its write whitelist in one) only run below
+  // TPL_CALLBACK. At TPL_CALLBACK the whitelist stayed empty and the write to ios_data was refused.
+  gBS->RestoreTPL (TPL_APPLICATION);
   KickWatchdogs ();
   DEBUG ((DEBUG_WARN, "Woa64PostMortem: post-mortem firmware: dumping RAM, then resetting (no OS boot)\n"));
 
