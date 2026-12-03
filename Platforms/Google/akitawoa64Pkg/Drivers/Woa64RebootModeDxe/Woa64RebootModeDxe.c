@@ -89,6 +89,46 @@ ResetTypeName (
   }
 }
 
+//
+// The PE image holding Address: walk back page by page to an "MZ" header whose PE header covers Address.
+// Logs base, offset, TimeDateStamp and SizeOfImage (enough to match the file on disk).
+//
+STATIC
+VOID
+LogImageOf (
+  IN CONST CHAR8  *What,
+  IN UINTN        Address
+  )
+{
+  UINTN   Page;
+  UINTN   Steps;
+  UINT8   *P;
+  UINT32  Pe;
+  UINT32  Size;
+
+  Page = Address & ~(UINTN)(SIZE_4KB - 1);
+  for (Steps = 0; Steps < 4096 && Page >= SIZE_4KB; Steps++, Page -= SIZE_4KB) {
+    P = (UINT8 *)Page;
+    if ((P[0] != 'M') || (P[1] != 'Z')) {
+      continue;
+    }
+
+    Pe = *(UINT32 *)(P + 0x3C);
+    if ((Pe >= SIZE_4KB) || (*(UINT32 *)(P + Pe) != SIGNATURE_32 ('P', 'E', 0, 0))) {
+      continue;
+    }
+
+    Size = *(UINT32 *)(P + Pe + 0x18 + 0x38);
+    if (Address < Page + Size) {
+      DEBUG ((DEBUG_WARN, "Woa64RebootMode:   %a 0x%lx = image 0x%lx + 0x%lx (TimeDateStamp 0x%x, SizeOfImage 0x%x)\n",
+              What, (UINT64)Address, (UINT64)Page, (UINT64)(Address - Page), *(UINT32 *)(P + Pe + 8), Size));
+      return;
+    }
+  }
+
+  DEBUG ((DEBUG_WARN, "Woa64RebootMode:   %a 0x%lx: no image found\n", What, (UINT64)Address));
+}
+
 STATIC
 VOID
 EFIAPI
@@ -122,9 +162,31 @@ LoggingResetSystem (
       DEBUG ((DEBUG_WARN, "Woa64RebootMode: reset reason string: \"%a\"\n", Text));
     }
 
+    // who: the caller's image, then the frame-pointer chain (Windows ARM64 code keeps x29 frames: {x29, x30})
+    LogImageOf ("caller", Caller);
+    {
+      UINTN  *Frame = (UINTN *)__builtin_frame_address (0);
+      UINTN  Depth;
+
+      for (Depth = 0; Depth < 12 && Frame != NULL && ((UINTN)Frame & 7) == 0 && (UINTN)Frame > SIZE_1MB; Depth++) {
+        if (Frame[1] == 0) {
+          break;
+        }
+
+        LogImageOf ("frame", Frame[1]);
+        if (Frame[0] <= (UINTN)Frame) {
+          break;
+        }
+
+        Frame = (UINTN *)Frame[0];
+      }
+    }
+
     PmuAccess (PMU_REG_WRITE, REBOOT_MODE_BOOTLOADER);
-    DEBUG ((DEBUG_WARN, "Woa64RebootMode: reboot mode 0x%x set (reads back 0x%lx); resetting\n", REBOOT_MODE_BOOTLOADER,
-            PmuAccess (PMU_REG_READ, 0)));
+    DEBUG ((DEBUG_WARN, "Woa64RebootMode: reboot mode 0x%x set (reads back 0x%lx); resetting WARM (keeps the mode)\n",
+            REBOOT_MODE_BOOTLOADER, PmuAccess (PMU_REG_READ, 0)));
+    // a warm reset: the cold one (boot 5) cleared the mode and the bootloader went on to Android
+    mOriginalResetSystem (EfiResetWarm, ResetStatus, DataSize, ResetData);
   }
 
   mOriginalResetSystem (ResetType, ResetStatus, DataSize, ResetData);
