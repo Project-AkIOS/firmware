@@ -17,7 +17,11 @@
   - Writes to EL1's MMU registers trap (HCR_EL2.TVM) for the first ones on each CPU: the loader's and the kernel's
     paging setup, step by step.
   - HVC answers SMCCC NOT_SUPPORTED.
-  Every 5 s a summary line gives each CPU's counters and last trap address: a CPU that stops trapping shows there.
+  - Once the kernel idles, reads of those registers trap as well (HCR_EL2.TRVM) and are emulated. The rare ones (TCR,
+    SCTLR, TTBR1, MAIR...: a bugcheck saves them first thing) get a stack trace: frame-pointer chain resolved to PE
+    images found in guest memory, and the top of the stack. Finding ntoskrnl gives KiBugCheckData, logged once set.
+  Every 5 s a summary line gives each CPU's counters (WFI wakes by interrupt and the INTIDs pending, trapped reads)
+  and last trap address: a CPU that stops trapping shows there.
 
   The log goes into the ramoops console zone (0xFD3FF000; the firmware's own log is in the pmsg zone after it), which
   Android shows after the next warm reset as /sys/fs/pstore/console-ramoops-0.
@@ -54,10 +58,15 @@
 #define SUSPEND_BUDGET    30                   // CPU_SUSPEND calls logged per CPU
 #define OTHER_BUDGET      30                   // unexpected traps logged per CPU
 #define SUMMARY_PERIOD    (5 * CNT_FREQ)
-#define HVC_HELLO         0x4157               // the HVC the boot CPU makes right after the drop: proves the trap path
+#define TRACE_BUDGET      3                    // stack traces per CPU (reads of rarely read MMU registers)
+#define NT_TIMESTAMP      0x57A58BEEu          // 14901 ntoskrnl.exe
+#define NT_BUGCHECK_RVA   0x2C19A0ULL          // its KiBugCheckData (code, 4 parameters)
+#define NT_MODULELIST_RVA 0x2B63B0ULL          // its PsLoadedModuleList (exported)
+#define HVC_HELLO        0x4157               // the HVC the boot CPU makes right after the drop: proves the trap path
 
 #define HCR_RW            (1ULL << 31)
 #define HCR_TVM           (1ULL << 26)
+#define HCR_TRVM          (1ULL << 30)
 #define HCR_TSC           (1ULL << 19)
 #define HCR_TWI           (1ULL << 13)
 #define HCR_APK           (1ULL << 40)
@@ -107,6 +116,30 @@ CORE_SLOT  mCoreSlot[NCPU];
 UINT8      mEl2Stack[NCPU * EL2_STACK_SIZE] __attribute__ ((aligned (16)));
 UINT64     mEl2Pt[512] __attribute__ ((aligned (4096)));
 
+typedef struct {
+  UINT64    IrqWakes;                          // emulated WFIs ended by a pending IRQ (the rest: 1 ms passed)
+  UINT32    Intid[6];                          // the INTIDs pending at those wakes
+  UINT32    IntCount[6];
+  UINT32    IntOther;
+  UINT32    Reads;                             // MMU register reads trapped (TRVM)
+  UINT32    Traces;
+  UINT32    TrvmOn;
+} CORE_STAT;
+
+typedef struct {
+  UINT64    Base;
+  UINT64    Size;
+  UINT32    TimeStamp;
+} GUEST_MODULE;
+
+STATIC CORE_STAT        mCoreStat[NCPU];
+STATIC GUEST_MODULE     mModule[24];
+STATIC UINT32           mModuleCount;
+STATIC volatile UINT32  mModLock;
+STATIC UINT64           mBugCheckPa;           // KiBugCheckData's physical address, once ntoskrnl is found
+STATIC UINT32           mBugCheckLogged;
+STATIC UINT64           mNtBase;
+STATIC UINT64           mLastKernelMsr;        // a kernel address (the last trapped MMU register write there)
 STATIC volatile UINT32  mLogLock;
 STATIC UINT64           mLastSummary;
 STATIC UINT64           mImageBase;            // for cleaning the image to the point of coherency
@@ -297,7 +330,7 @@ Log (
   ...
   )
 {
-  CHAR8    Line[200];
+  CHAR8    Line[256];
   UINTN    Len;
   UINT64   Ticks;
   UINT64   Micro;
@@ -331,6 +364,12 @@ Log (
 
 STATIC
 VOID
+CheckBugCheck (
+  UINTN  Cpu
+  );
+
+STATIC
+VOID
 Summary (
   UINTN  Cpu
   )
@@ -343,11 +382,17 @@ Summary (
   }
 
   mLastSummary = Now;
+  CheckBugCheck (Cpu);
   for (Index = 0; Index < NCPU; Index++) {
-    CORE_SLOT  *S = &mCoreSlot[Index];
+    CORE_SLOT  *S  = &mCoreSlot[Index];
+    CORE_STAT  *St = &mCoreStat[Index];
 
     if ((S->Wfi | S->Smc) != 0) {
-      Log (Cpu, "summary: cpu%d wfi %d smc %d last trap at %x", (UINT64)Index, S->Wfi, S->Smc, S->LastElr);
+      Log (Cpu, "summary: cpu%d wfi %d (irq wakes %d: %d:%d %d:%d %d:%d %d:%d %d:%d %d:%d +%d) smc %d reads %d last trap at %x",
+           (UINT64)Index, S->Wfi, St->IrqWakes, (UINT64)St->Intid[0], (UINT64)St->IntCount[0], (UINT64)St->Intid[1],
+           (UINT64)St->IntCount[1], (UINT64)St->Intid[2], (UINT64)St->IntCount[2], (UINT64)St->Intid[3],
+           (UINT64)St->IntCount[3], (UINT64)St->Intid[4], (UINT64)St->IntCount[4], (UINT64)St->Intid[5],
+           (UINT64)St->IntCount[5], (UINT64)St->IntOther, S->Smc, (UINT64)St->Reads, S->LastElr);
     }
   }
 }
@@ -364,6 +409,268 @@ SetEntry (
   mCoreSlot[Target].Context = Context;
   CleanLine ((UINT64)(UINTN)&mCoreSlot[Target]);           // the target reads it with its MMU off
   __asm__ volatile ("dsb sy" : : : "memory");
+}
+
+//
+// The guest's memory, seen from EL2: its EL1 translation (AT S1E1R; PAR_EL1 is the guest's, so it is kept), then the
+// physical address through the monitor's identity map (DRAM only)
+//
+STATIC
+BOOLEAN
+GuestPa (
+  UINT64  Va,
+  UINT64  *Pa
+  )
+{
+  UINT64  Saved = READ_SYSREG (par_el1);
+  UINT64  Par;
+  UINT64  Gib;
+
+  __asm__ volatile ("at s1e1r, %0\n isb" : : "r" (Va) : "memory");
+  Par = READ_SYSREG (par_el1);
+  WRITE_SYSREG (par_el1, Saved);
+  if ((Par & 1) != 0) {
+    return FALSE;
+  }
+
+  *Pa = (Par & 0x0000FFFFFFFFF000ULL) | (Va & 0xFFF);
+  Gib = *Pa >> 30;
+  return ((Gib >= 2) && (Gib < 4)) || ((Gib >= 34) && (Gib < 42));
+}
+
+STATIC
+BOOLEAN
+GuestRead64 (
+  UINT64  Va,
+  UINT64  *Value
+  )
+{
+  UINT64  Pa;
+
+  if (((Va & 7) != 0) || !GuestPa (Va, &Pa)) {
+    return FALSE;
+  }
+
+  *Value = *(volatile UINT64 *)(UINTN)Pa;
+  return TRUE;
+}
+
+STATIC
+BOOLEAN
+GuestRead32 (
+  UINT64  Va,
+  UINT32  *Value
+  )
+{
+  UINT64  Pa;
+
+  if (((Va & 3) != 0) || !GuestPa (Va, &Pa)) {
+    return FALSE;
+  }
+
+  *Value = *(volatile UINT32 *)(UINTN)Pa;
+  return TRUE;
+}
+
+//
+// The PE image a guest address lies in: its headers, found by walking down from the address (cached). Finding
+// ntoskrnl gives KiBugCheckData.
+//
+STATIC
+BOOLEAN
+ModuleOf (
+  UINTN         Cpu,
+  UINT64        Va,
+  GUEST_MODULE  *Out
+  )
+{
+  UINT32   Index;
+  UINT64   P;
+  UINT32   W;
+  UINT32   Lfanew;
+  UINT32   Ts;
+  UINT32   Size;
+  BOOLEAN  Found = FALSE;
+
+  while (__atomic_exchange_n (&mModLock, 1, __ATOMIC_ACQUIRE) != 0) {
+    while (mModLock != 0) {
+    }
+  }
+
+  for (Index = 0; Index < mModuleCount; Index++) {
+    if ((Va >= mModule[Index].Base) && (Va < mModule[Index].Base + mModule[Index].Size)) {
+      *Out  = mModule[Index];
+      Found = TRUE;
+      break;
+    }
+  }
+
+  for (P = Va & ~0xFFFULL, Index = 0; !Found && (Index < 8192) && (P >= 0x1000); Index++, P -= 0x1000) {
+    if (!GuestRead32 (P, &W) || ((W & 0xFFFF) != 0x5A4D)) {
+      continue;
+    }
+
+    if (!GuestRead32 (P + 0x3C, &Lfanew) || (Lfanew >= 0x800) || ((Lfanew & 3) != 0) ||
+        !GuestRead32 (P + Lfanew, &W) || (W != 0x4550) ||
+        !GuestRead32 (P + Lfanew + 8, &Ts) || !GuestRead32 (P + Lfanew + 0x50, &Size))
+    {
+      continue;
+    }
+
+    if (Va >= P + Size) {
+      break;                                                // the image below is not this address's
+    }
+
+    Out->Base      = P;
+    Out->Size      = Size;
+    Out->TimeStamp = Ts;
+    Found          = TRUE;
+    if (mModuleCount < (sizeof (mModule) / sizeof (mModule[0]))) {
+      mModule[mModuleCount++] = *Out;
+    }
+
+    Log (Cpu, "module at %x, size %x, timestamp %x", P, (UINT64)Size, (UINT64)Ts);
+    if ((Ts == NT_TIMESTAMP) && (mBugCheckPa == 0) && GuestPa (P + NT_BUGCHECK_RVA, &mBugCheckPa)) {
+      mNtBase = P;
+      Log (Cpu, "ntoskrnl found: KiBugCheckData at %x (pa %x)", P + NT_BUGCHECK_RVA, mBugCheckPa);
+    }
+  }
+
+  __atomic_store_n (&mModLock, 0, __ATOMIC_RELEASE);
+  return Found;
+}
+
+STATIC
+VOID
+LogAddr (
+  UINTN        Cpu,
+  CONST CHAR8  *Label,
+  UINT64       Va
+  )
+{
+  GUEST_MODULE  M;
+
+  if ((Va >= 0xFFFF000000000000ULL) && ModuleOf (Cpu, Va, &M)) {
+    Log (Cpu, "  %s %x = %x+%x (ts %x)", Label, Va, M.Base, Va - M.Base, (UINT64)M.TimeStamp);
+  } else {
+    Log (Cpu, "  %s %x", Label, Va);
+  }
+}
+
+//
+// A guest UNICODE_STRING as ASCII (non-ASCII characters as '?')
+//
+STATIC
+VOID
+GuestUnicode (
+  UINT64  Va,
+  CHAR8   *Out,
+  UINTN   Room
+  )
+{
+  UINT32  Head;
+  UINT64  Buffer;
+  UINT64  Pa;
+  UINT16  Ch;
+  UINTN   Index;
+  UINTN   Len = 0;
+
+  if (GuestRead32 (Va, &Head) && GuestRead64 (Va + 8, &Buffer)) {
+    for (Index = 0; (Index < (Head & 0xFFFF) / 2) && (Len + 1 < Room); Index++) {
+      if (((Buffer & 1) != 0) || !GuestPa (Buffer + Index * 2, &Pa)) {
+        break;
+      }
+
+      Ch         = *(volatile UINT16 *)(UINTN)Pa;
+      Out[Len++] = ((Ch >= 0x20) && (Ch < 0x7F)) ? (CHAR8)Ch : '?';
+    }
+  }
+
+  Out[Len] = '\0';
+}
+
+STATIC
+VOID
+CheckBugCheck (
+  UINTN  Cpu
+  )
+{
+  volatile UINT64  *Data = (volatile UINT64 *)(UINTN)mBugCheckPa;
+  CHAR8            Name[100];
+  UINT64           Head;
+  UINT64           Entry;
+  UINT64           Base;
+  UINT32           Size;
+  UINTN            Count;
+
+  if ((Data == NULL) || (mBugCheckLogged != 0) || (Data[0] == 0)) {
+    return;
+  }
+
+  mBugCheckLogged = 1;
+  Log (Cpu, "BUGCHECK %x (%x, %x, %x, %x)", Data[0], Data[1], Data[2], Data[3], Data[4]);
+  if ((UINT32)Data[0] == 0x7B) {                            // INACCESSIBLE_BOOT_DEVICE: P1 is the boot device's name
+    GuestUnicode (Data[1], Name, sizeof (Name));
+    Log (Cpu, "  boot device: \"%s\"", Name);
+  }
+
+  // the drivers the kernel has (PsLoadedModuleList: KLDR_DATA_TABLE_ENTRY, DllBase +0x30, SizeOfImage +0x40,
+  // BaseDllName +0x58)
+  Head = mNtBase + NT_MODULELIST_RVA;
+  for (Count = 0, Entry = Head; (Count < 250) && GuestRead64 (Entry, &Entry) && (Entry != Head) && (Entry != 0); Count++) {
+    Base = 0;
+    Size = 0;
+    GuestRead64 (Entry + 0x30, &Base);
+    GuestRead32 (Entry + 0x40, &Size);
+    GuestUnicode (Entry + 0x58, Name, sizeof (Name));
+    Log (Cpu, "  loaded %s at %x size %x", Name, Base, (UINT64)Size);
+  }
+}
+
+//
+// Where the guest is: registers, the frame-pointer chain (with modules) and the top of its stack
+//
+STATIC
+VOID
+StackTrace (
+  EL2_FRAME    *F,
+  UINTN        Cpu,
+  CONST CHAR8  *Why
+  )
+{
+  UINT64  Sp = ((F->Spsr & 0xF) == 5) ? READ_SYSREG (sp_el1) : READ_SYSREG (sp_el0);
+  UINT64  Fp = F->X[29];
+  UINT64  Next;
+  UINT64  Lr;
+  UINT64  W[4];
+  UINTN   Index;
+  UINTN   J;
+
+  Log (Cpu, "TRACE %s: pc %x sp %x x0 %x x1 %x x2 %x x3 %x x4 %x", Why, F->Elr, Sp, F->X[0], F->X[1], F->X[2], F->X[3],
+       F->X[4]);
+  LogAddr (Cpu, "pc", F->Elr);
+  LogAddr (Cpu, "lr", F->X[30]);
+  for (Index = 0; Index < 16; Index++) {
+    if (!GuestRead64 (Fp, &Next) || !GuestRead64 (Fp + 8, &Lr) || (Lr == 0)) {
+      break;
+    }
+
+    LogAddr (Cpu, "frame", Lr);
+    if (Next <= Fp) {
+      break;
+    }
+
+    Fp = Next;
+  }
+
+  for (Index = 0; Index < 8; Index++) {
+    for (J = 0; J < 4; J++) {
+      W[J] = 0;
+      GuestRead64 (Sp + (Index * 4 + J) * 8, &W[J]);
+    }
+
+    Log (Cpu, "  sp+%x: %x %x %x %x", (UINT64)(Index * 32), W[0], W[1], W[2], W[3]);
+  }
 }
 
 STATIC
@@ -446,7 +753,24 @@ HandleWfi (
   UINT64     Now = READ_SYSREG (cntpct_el0);
   UINT64     Deadline;
 
+  CORE_STAT  *St = &mCoreStat[Cpu];
+  UINT32     Intid;
+  UINTN      Index;
+
   Me->Wfi++;
+  if (mOsRunning && (St->TrvmOn == 0)) {
+    // the kernel idles here: from now on reads of the MMU registers trap too, and the rare ones (a bugcheck saves
+    // them first thing) get a stack trace
+    St->TrvmOn = 1;
+    WRITE_SYSREG (hcr_el2, READ_SYSREG (hcr_el2) | HCR_TRVM);
+    __asm__ volatile ("isb" : : : "memory");
+    Log (Cpu, "first idle: MMU register reads trapped from now on");
+    LogAddr (Cpu, "idle at", F->Elr);
+    if (mLastKernelMsr != 0) {
+      LogAddr (Cpu, "last kernel msr at", mLastKernelMsr);
+    }
+  }
+
   if (mOsRunning && (Now - Me->LastSample >= CNT_FREQ)) {
     Me->LastSample = Now;
     Log (Cpu, "wfi #%d at %x (lr %x)", Me->Wfi, F->Elr, F->X[30]);
@@ -455,6 +779,27 @@ HandleWfi (
   // the WFI itself: until an IRQ or FIQ is pending (ISR_EL1 at EL2 shows the physical lines) or 1 ms passed
   Deadline = Now + CNT_FREQ / 1000;
   while (((READ_SYSREG (isr_el1) & 0xC0) == 0) && (READ_SYSREG (cntpct_el0) < Deadline)) {
+  }
+
+  if ((READ_SYSREG (isr_el1) & 0x80) != 0) {
+    St->IrqWakes++;
+    Intid = (UINT32)(READ_SYSREG (S3_0_C12_C12_2) & 0xFFFFFF);   // ICC_HPPIR1_EL1: the highest pending group 1 INTID
+    for (Index = 0; Index < 6; Index++) {
+      if (St->IntCount[Index] == 0) {
+        St->Intid[Index]    = Intid;
+        St->IntCount[Index] = 1;
+        break;
+      }
+
+      if (St->Intid[Index] == Intid) {
+        St->IntCount[Index]++;
+        break;
+      }
+    }
+
+    if (Index == 6) {
+      St->IntOther++;
+    }
   }
 }
 
@@ -497,13 +842,46 @@ HandleMsr (
   CONST CHAR8  *Name = MsrName (Key);
   UINT32       Budget = (Cpu == 0) ? TVM_BUDGET_BOOT : TVM_BUDGET;
 
-  if ((Iss & 1) != 0) {                                     // a read: not trapped by TVM, unexpected
-    Log (Cpu, "unexpected sysreg read trap, ESR %x at %x", Esr, F->Elr);
+  if ((Iss & 1) != 0) {                                     // a read (TRVM): the real value
+    CORE_STAT  *St = &mCoreStat[Cpu];
+
+    switch (Key) {
+      case 0x30100: Value = READ_SYSREG (sctlr_el1); break;
+      case 0x30200: Value = READ_SYSREG (ttbr0_el1); break;
+      case 0x30201: Value = READ_SYSREG (ttbr1_el1); break;
+      case 0x30202: Value = READ_SYSREG (tcr_el1); break;
+      case 0x30510: Value = READ_SYSREG (afsr0_el1); break;
+      case 0x30511: Value = READ_SYSREG (afsr1_el1); break;
+      case 0x30520: Value = READ_SYSREG (esr_el1); break;
+      case 0x30600: Value = READ_SYSREG (far_el1); break;
+      case 0x30A20: Value = READ_SYSREG (mair_el1); break;
+      case 0x30A30: Value = READ_SYSREG (amair_el1); break;
+      case 0x30D01: Value = READ_SYSREG (contextidr_el1); break;
+      default:
+        Value = 0;
+        Log (Cpu, "unexpected sysreg read trap, ESR %x at %x", Esr, F->Elr);
+        break;
+    }
+
     if (Rt != 31) {
-      F->X[Rt] = 0;
+      F->X[Rt] = Value;
+    }
+
+    St->Reads++;
+    CheckBugCheck (Cpu);
+    if ((Name != NULL) && (Key != 0x30200) && (Key != 0x30520) && (Key != 0x30600) && (Key != 0x30510) &&
+        (Key != 0x30511) && (St->Traces < TRACE_BUDGET))
+    {
+      St->Traces++;
+      StackTrace (F, Cpu, Name);
+      CheckBugCheck (Cpu);
     }
 
     return;
+  }
+
+  if (F->Elr >= 0xFFFF000000000000ULL) {
+    mLastKernelMsr = F->Elr;
   }
 
   switch (Key) {
