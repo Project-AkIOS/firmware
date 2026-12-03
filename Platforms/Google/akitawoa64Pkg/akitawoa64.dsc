@@ -77,6 +77,14 @@
 [PcdsFixedAtBuild]
   gAkitawoa64PkgTokenSpaceGuid.PcdWoa64RtcBase|$(WOA64_RTC_BASE)
 
+  #
+  # Variables: winload stores the code integrity policy (CurrentPolicy, ~16 KB on 14901) in a variable; Silicium's
+  # 8 KB limit refused it. Room for 32 KB variables in a 256 KB (emulated, RAM) store.
+  #
+  gEfiMdeModulePkgTokenSpaceGuid.PcdMaxVariableSize|0x8000
+  gEfiMdeModulePkgTokenSpaceGuid.PcdMaxAuthVariableSize|0x8000
+  gEfiMdeModulePkgTokenSpaceGuid.PcdVariableStoreSize|0x40000
+
 [LibraryClasses]
   #
   # Memory Libraries

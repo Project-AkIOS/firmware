@@ -45,7 +45,8 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "AKIOS ", "AKITAWOA", 0x00000002)
         // USB device/dual-role controller (Synopsys DWC_usb31 1.10a, dwc3@11210000) and its link + eUSB2 PHY
         Device (USB0)
         {
-            Name (_HID, "AKWP0002")
+            Name (_HID, "INT3445")              // Windows' generic DWC3 device-mode ID: ufxsynopsys.sys (USB function)
+            Name (_CID, "AKWP0002")
             Name (_UID, 0)
             Name (_CCA, 0)
             Name (_CRS, ResourceTemplate ()
