@@ -22,6 +22,7 @@
 #include <Pi/PiDxeCis.h>
 #include <Guid/EventGroup.h>
 #include <Protocol/BlockIo.h>
+#include <Protocol/MemoryAttribute.h>
 #include <Protocol/PartitionInfo.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
@@ -67,7 +68,63 @@ typedef struct {
 } DUMP_HEADER;
 #pragma pack()
 
-STATIC EFI_EVENT  mReadyToBootEvent;
+STATIC EFI_EVENT                      mReadyToBootEvent;
+STATIC EFI_MEMORY_ATTRIBUTE_PROTOCOL  *mMemAttr;
+STATIC UINT8                          *mBounce;      // DUMP_CHUNK bytes: chunks with unmapped pages
+STATIC UINT64                         mUnmapped;     // bytes written as zeros (not mapped: guard pages etc.)
+
+//
+// Can the range be read? Not if any page of it is unmapped or read-protected (guard pages: a read faults).
+// Without the memory attribute protocol everything is assumed readable.
+//
+STATIC
+BOOLEAN
+IsReadable (
+  IN UINT64  Base,
+  IN UINT64  Length
+  )
+{
+  UINT64  Attributes;
+
+  if (mMemAttr == NULL) {
+    return TRUE;
+  }
+
+  if (EFI_ERROR (mMemAttr->GetMemoryAttributes (mMemAttr, Base, Length, &Attributes))) {
+    return FALSE;     // EFI_NO_MAPPING: unmapped, or attributes differ inside the range
+  }
+
+  return (Attributes & EFI_MEMORY_RP) == 0;
+}
+
+//
+// The data to write for [Base, Base + Size): the memory itself when all of it is readable, else a copy in the bounce
+// buffer with the unreadable pages zeroed.
+//
+STATIC
+VOID *
+ChunkData (
+  IN UINT64  Base,
+  IN UINTN   Size
+  )
+{
+  UINTN  Offset;
+
+  if (IsReadable (Base, Size)) {
+    return (VOID *)(UINTN)Base;
+  }
+
+  for (Offset = 0; Offset < Size; Offset += SIZE_4KB) {
+    if (IsReadable (Base + Offset, SIZE_4KB)) {
+      CopyMem (mBounce + Offset, (VOID *)(UINTN)(Base + Offset), SIZE_4KB);
+    } else {
+      ZeroMem (mBounce + Offset, SIZE_4KB);
+      mUnmapped += SIZE_4KB;
+    }
+  }
+
+  return mBounce;
+}
 
 STATIC
 VOID
@@ -133,6 +190,13 @@ FindNt (
   UINT8   *P;
 
   for (Page = ALIGN_VALUE (Base, SIZE_4KB); Page + SIZE_4KB <= Base + Length; Page += SIZE_4KB) {
+    // a whole 4 MiB stretch at a time when it is readable, page by page where it is not
+    if (((Page & (DUMP_CHUNK - 1)) == 0) && (Page + DUMP_CHUNK <= Base + Length) && IsReadable (Page, DUMP_CHUNK)) {
+      // fast path: nothing to skip in this chunk
+    } else if (!IsReadable (Page, SIZE_4KB)) {
+      continue;
+    }
+
     P = (UINT8 *)(UINTN)Page;
     if ((P[0] == 'M') && (P[1] == 'Z') && (ReadUnaligned32 ((UINT32 *)(P + 0x3C)) == NT_PE_OFFSET) &&
         (ReadUnaligned32 ((UINT32 *)(P + NT_PE_OFFSET)) == SIGNATURE_32 ('P', 'E', 0, 0)) &&
@@ -177,9 +241,15 @@ OnReadyToBoot (
     return;
   }
 
-  Header = AllocateZeroPool (sizeof (DUMP_HEADER) < SIZE_4KB ? SIZE_4KB : sizeof (DUMP_HEADER));
+  if (EFI_ERROR (gBS->LocateProtocol (&gEfiMemoryAttributeProtocolGuid, NULL, (VOID **)&mMemAttr))) {
+    mMemAttr = NULL;
+    DEBUG ((DEBUG_WARN, "Woa64PostMortem: no memory attribute protocol: assuming all system memory is mapped\n"));
+  }
+
+  mBounce = AllocatePages (EFI_SIZE_TO_PAGES (DUMP_CHUNK));
+  Header  = AllocateZeroPool (sizeof (DUMP_HEADER) < SIZE_4KB ? SIZE_4KB : sizeof (DUMP_HEADER));
   BlockIo = FindDumpPartition ();
-  if ((Header == NULL) || (BlockIo == NULL)) {
+  if ((Header == NULL) || (BlockIo == NULL) || (mBounce == NULL)) {
     DEBUG ((DEBUG_ERROR, "Woa64PostMortem: partition \"%s\" %a\n", DUMP_PARTITION, BlockIo ? "ok" : "NOT FOUND"));
     goto Reset;
   }
@@ -248,7 +318,7 @@ OnReadyToBoot (
       KickWatchdogs ();
       Status = BlockIo->WriteBlocks (BlockIo, BlockIo->Media->MediaId,
                                      Header->Range[Index].FirstBlock + DivU64x32 (Offset, BlockSize), Size,
-                                     (VOID *)(UINTN)(Header->Range[Index].Base + Offset));
+                                     ChunkData (Header->Range[Index].Base + Offset, Size));
       if (EFI_ERROR (Status)) {
         DEBUG ((DEBUG_ERROR, "Woa64PostMortem: write at 0x%lx failed: %r (skipped)\n",
                 Header->Range[Index].Base + Offset, Status));
@@ -262,8 +332,8 @@ OnReadyToBoot (
   }
 
   BlockIo->FlushBlocks (BlockIo);
-  DEBUG ((DEBUG_WARN, "Woa64PostMortem: done, %lu MiB in %u ranges written to \"%s\"\n", Done >> 20,
-          Header->RangeCount, DUMP_PARTITION));
+  DEBUG ((DEBUG_WARN, "Woa64PostMortem: done, %lu MiB in %u ranges written to \"%s\" (%lu KiB unmapped, zeroed)\n",
+          Done >> 20, Header->RangeCount, DUMP_PARTITION, mUnmapped >> 10));
 
 Reset:
   DEBUG ((DEBUG_WARN, "Woa64PostMortem: resetting\n"));
