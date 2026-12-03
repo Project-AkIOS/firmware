@@ -1,0 +1,43 @@
+##
+#  Bring-up post-mortem: after a dead Windows boot, dumps RAM to the ios_data partition and logs ntoskrnl's
+#  KiBugCheckData, then resets (no OS boot). Built only with WOA64_POSTMORTEM = TRUE.
+#
+#  Copyright (c) 2026, AkIOS contributors.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010019
+  BASE_NAME      = Woa64PostMortemDxe
+  FILE_GUID      = 3E9C6A27-5B1D-4F80-A2C4-71D08E5B9F13
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 0.1
+  ENTRY_POINT    = Woa64PostMortemDxeEntry
+
+[Sources]
+  Woa64PostMortemDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  DxeServicesTableLib
+  IoLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiRuntimeServicesTableLib
+
+[Protocols]
+  gEfiBlockIoProtocolGuid         ## CONSUMES
+  gEfiPartitionInfoProtocolGuid   ## CONSUMES
+
+[Guids]
+  gEfiEventReadyToBootGuid        ## CONSUMES
+
+[Depex]
+  TRUE

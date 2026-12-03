@@ -36,6 +36,9 @@
   #   WOA64_RTC_BASE: the firmware clock's date at counter 0, Unix seconds (Woa64RtcLib); 1472731200 = 2016-09-01
   #   12:00:00 UTC, inside the 14901 build's development certificate (2015-10-28 to 2017-01-28)
   DEFINE WOA64_RTC_BASE          = 1472731200
+  #   WOA64_POSTMORTEM: bring-up post-mortem image: dump RAM to ios_data at ReadyToBoot, log ntoskrnl's
+  #   KiBugCheckData, reset; boots no OS. FALSE for the normal image (tools: build it as a separate image)
+  DEFINE WOA64_POSTMORTEM        = FALSE
 
 
 !include ZumaPkg/ZumaPkg.dsc.inc
@@ -112,6 +115,9 @@
   }
 !if $(WOA64_USB_LOG) == TRUE
   akitawoa64Pkg/Drivers/Woa64UsbSerialDxe/Woa64UsbSerialDxe.inf
+!endif
+!if $(WOA64_POSTMORTEM) == TRUE
+  akitawoa64Pkg/Drivers/Woa64PostMortemDxe/Woa64PostMortemDxe.inf
 !endif
   # an EFI serial port over the serial library (the pstore log): applications' serial output lands there too
   MdeModulePkg/Universal/SerialDxe/SerialDxe.inf

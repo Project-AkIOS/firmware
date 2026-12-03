@@ -1,0 +1,283 @@
+/**
+  Post-mortem of a dead Windows boot: a full RAM dump to the ios_data partition.
+
+  Bring-up only, in a separate woa64 firmware image (WOA64_POSTMORTEM = TRUE), RAM-booted with fastboot right after a
+  Windows boot died and the phone warm-reset into fastboot (the watchdog's reset keeps DRAM; booting Android would
+  not). At ReadyToBoot (the storage stack is up) it:
+  1. looks for the 14901 ntoskrnl image in system memory (its PE header: TimeDateStamp + SizeOfImage) and logs its
+     physical base and KiBugCheckData (rva 0x2C19A0): a bugcheck or a hang, answered in the pstore log;
+  2. writes every system-memory range of the GCD map, raw, to the ios_data partition (an iOS volume: the firmware may
+     write it): block 0 is a header ("AKWPDUMP", then { base, length, first block } per range), data from block 1;
+  3. resets the phone (cold), so it comes back in Android, where the dump is read from the partition.
+  The memory this firmware itself occupies is lost, the rest is what the dead OS left. The watchdogs are reloaded by
+  hand while dumping (this runs at TPL_CALLBACK, above Woa64WatchdogDxe's kick timer).
+
+  Only woa64's firmware (akitawoa64Pkg) has this driver, and only when WOA64_POSTMORTEM is TRUE.
+
+  Copyright (c) 2026, AkIOS contributors.
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#include <Uefi.h>
+#include <Pi/PiDxeCis.h>
+#include <Guid/EventGroup.h>
+#include <Protocol/BlockIo.h>
+#include <Protocol/PartitionInfo.h>
+#include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/DebugLib.h>
+#include <Library/DxeServicesTableLib.h>
+#include <Library/IoLib.h>
+#include <Library/MemoryAllocationLib.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Library/UefiRuntimeServicesTableLib.h>
+
+#define DUMP_PARTITION      L"ios_data"
+#define DUMP_MAGIC          SIGNATURE_64 ('A', 'K', 'W', 'P', 'D', 'U', 'M', 'P')
+#define DUMP_CHUNK          SIZE_4MB
+#define DUMP_MAX_RANGES     64
+
+// the 14901 ntoskrnl.exe (MobileOS arm64 fre 10.0.14901.1000)
+#define NT_PE_OFFSET        0xF8
+#define NT_TIMEDATESTAMP    0x57A58BEE
+#define NT_SIZEOFIMAGE      0x810000
+#define NT_KIBUGCHECKDATA   0x2C19A0
+
+// Samsung watchdogs (see Woa64WatchdogDxe)
+#define WDT_WTCON           0x00
+#define WDT_WTDAT           0x04
+#define WDT_WTCNT           0x08
+
+#pragma pack(1)
+typedef struct {
+  UINT64    Base;
+  UINT64    Length;
+  UINT64    FirstBlock;      // in the partition's blocks
+} DUMP_RANGE;
+
+typedef struct {
+  UINT64        Magic;
+  UINT32        Version;     // 1
+  UINT32        BlockSize;
+  UINT32        RangeCount;
+  UINT32        Reserved;
+  UINT64        NtBase;      // physical base of ntoskrnl found, 0 if none
+  UINT64        BugCheck[5]; // KiBugCheckData as found
+  DUMP_RANGE    Range[DUMP_MAX_RANGES];
+} DUMP_HEADER;
+#pragma pack()
+
+STATIC EFI_EVENT  mReadyToBootEvent;
+
+STATIC
+VOID
+KickWatchdogs (
+  VOID
+  )
+{
+  STATIC CONST UINTN  Base[] = { 0x10060000, 0x10070000 };
+  UINTN               Index;
+
+  for (Index = 0; Index < ARRAY_SIZE (Base); Index++) {
+    if ((MmioRead32 (Base[Index] + WDT_WTCON) & 0x21) == 0x21) {
+      MmioWrite32 (Base[Index] + WDT_WTCNT, MmioRead32 (Base[Index] + WDT_WTDAT));
+    }
+  }
+}
+
+//
+// The ios_data partition's BlockIo (the partition driver puts PartitionInfo and BlockIo on the same handle)
+//
+STATIC
+EFI_BLOCK_IO_PROTOCOL *
+FindDumpPartition (
+  VOID
+  )
+{
+  EFI_HANDLE                   *Handles;
+  UINTN                        Count;
+  UINTN                        Index;
+  EFI_PARTITION_INFO_PROTOCOL  *Info;
+  EFI_BLOCK_IO_PROTOCOL        *BlockIo;
+
+  BlockIo = NULL;
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiPartitionInfoProtocolGuid, NULL, &Count, &Handles))) {
+    return NULL;
+  }
+
+  for (Index = 0; Index < Count && BlockIo == NULL; Index++) {
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiPartitionInfoProtocolGuid, (VOID **)&Info)) ||
+        (Info->Type != PARTITION_TYPE_GPT) || (StrCmp (Info->Info.Gpt.PartitionName, DUMP_PARTITION) != 0))
+    {
+      continue;
+    }
+
+    gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo);
+  }
+
+  FreePool (Handles);
+  return BlockIo;
+}
+
+//
+// ntoskrnl's image header, page by page through one range
+//
+STATIC
+UINT64
+FindNt (
+  IN UINT64  Base,
+  IN UINT64  Length
+  )
+{
+  UINT64  Page;
+  UINT8   *P;
+
+  for (Page = ALIGN_VALUE (Base, SIZE_4KB); Page + SIZE_4KB <= Base + Length; Page += SIZE_4KB) {
+    P = (UINT8 *)(UINTN)Page;
+    if ((P[0] == 'M') && (P[1] == 'Z') && (ReadUnaligned32 ((UINT32 *)(P + 0x3C)) == NT_PE_OFFSET) &&
+        (ReadUnaligned32 ((UINT32 *)(P + NT_PE_OFFSET)) == SIGNATURE_32 ('P', 'E', 0, 0)) &&
+        (ReadUnaligned32 ((UINT32 *)(P + NT_PE_OFFSET + 8)) == NT_TIMEDATESTAMP) &&
+        (ReadUnaligned32 ((UINT32 *)(P + NT_PE_OFFSET + 0x18 + 0x38)) == NT_SIZEOFIMAGE))
+    {
+      return Page;
+    }
+  }
+
+  return 0;
+}
+
+STATIC
+VOID
+EFIAPI
+OnReadyToBoot (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  EFI_GCD_MEMORY_SPACE_DESCRIPTOR  *Map;
+  UINTN                            MapCount;
+  UINTN                            Index;
+  EFI_BLOCK_IO_PROTOCOL            *BlockIo;
+  DUMP_HEADER                      *Header;
+  UINT32                           BlockSize;
+  UINT64                           Block;
+  UINT64                           Done;
+  UINT64                           Total;
+  UINT64                           Nt;
+  UINT64                           *Bc;
+  UINTN                            Size;
+  EFI_STATUS                       Status;
+
+  gBS->CloseEvent (Event);
+  KickWatchdogs ();
+  DEBUG ((DEBUG_WARN, "Woa64PostMortem: post-mortem firmware: dumping RAM, then resetting (no OS boot)\n"));
+
+  if (EFI_ERROR (gDS->GetMemorySpaceMap (&MapCount, &Map))) {
+    DEBUG ((DEBUG_ERROR, "Woa64PostMortem: no GCD memory map\n"));
+    return;
+  }
+
+  Header = AllocateZeroPool (sizeof (DUMP_HEADER) < SIZE_4KB ? SIZE_4KB : sizeof (DUMP_HEADER));
+  BlockIo = FindDumpPartition ();
+  if ((Header == NULL) || (BlockIo == NULL)) {
+    DEBUG ((DEBUG_ERROR, "Woa64PostMortem: partition \"%s\" %a\n", DUMP_PARTITION, BlockIo ? "ok" : "NOT FOUND"));
+    goto Reset;
+  }
+
+  BlockSize         = BlockIo->Media->BlockSize;
+  Header->Magic     = DUMP_MAGIC;
+  Header->Version   = 1;
+  Header->BlockSize = BlockSize;
+  Block             = 1;
+  Total             = 0;
+
+  // ranges, and the kernel
+  for (Index = 0; Index < MapCount && Header->RangeCount < DUMP_MAX_RANGES; Index++) {
+    if (Map[Index].GcdMemoryType != EfiGcdMemoryTypeSystemMemory) {
+      continue;
+    }
+
+    Header->Range[Header->RangeCount].Base       = Map[Index].BaseAddress;
+    Header->Range[Header->RangeCount].Length     = Map[Index].Length;
+    Header->Range[Header->RangeCount].FirstBlock = Block;
+    DEBUG ((DEBUG_WARN, "Woa64PostMortem: range %u: 0x%lx +0x%lx -> block %lu\n", Header->RangeCount,
+            Map[Index].BaseAddress, Map[Index].Length, Block));
+    Block += DivU64x32 (Map[Index].Length + BlockSize - 1, BlockSize);
+    Total += Map[Index].Length;
+    if (Header->NtBase == 0) {
+      Nt = FindNt (Map[Index].BaseAddress, Map[Index].Length);
+      if (Nt != 0) {
+        Header->NtBase = Nt;
+        Bc             = (UINT64 *)(UINTN)(Nt + NT_KIBUGCHECKDATA);
+        CopyMem (Header->BugCheck, Bc, sizeof (Header->BugCheck));
+      }
+    }
+
+    Header->RangeCount++;
+    KickWatchdogs ();
+  }
+
+  if (Header->NtBase != 0) {
+    DEBUG ((DEBUG_WARN, "Woa64PostMortem: ntoskrnl at physical 0x%lx; KiBugCheckData: %08lx (%lx, %lx, %lx, %lx)\n",
+            Header->NtBase, Header->BugCheck[0] & 0xFFFFFFFF, Header->BugCheck[1], Header->BugCheck[2],
+            Header->BugCheck[3], Header->BugCheck[4]));
+  } else {
+    DEBUG ((DEBUG_WARN, "Woa64PostMortem: no ntoskrnl image in RAM (never loaded, or overwritten)\n"));
+  }
+
+  if (MultU64x32 (Block, BlockSize) > MultU64x32 (BlockIo->Media->LastBlock + 1, BlockSize)) {
+    DEBUG ((DEBUG_ERROR, "Woa64PostMortem: %lu MiB do not fit in \"%s\"\n", Total >> 20, DUMP_PARTITION));
+    goto Reset;
+  }
+
+  Status = BlockIo->WriteBlocks (BlockIo, BlockIo->Media->MediaId, 0, ALIGN_VALUE (sizeof (DUMP_HEADER), BlockSize),
+                                 Header);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "Woa64PostMortem: header write failed: %r\n", Status));
+    goto Reset;
+  }
+
+  // the ranges, in chunks
+  Done = 0;
+  for (Index = 0; Index < Header->RangeCount; Index++) {
+    UINT64  Offset;
+
+    for (Offset = 0; Offset < Header->Range[Index].Length; Offset += Size) {
+      Size = (UINTN)MIN ((UINT64)DUMP_CHUNK, Header->Range[Index].Length - Offset);
+      Size = ALIGN_VALUE (Size, BlockSize);
+      KickWatchdogs ();
+      Status = BlockIo->WriteBlocks (BlockIo, BlockIo->Media->MediaId,
+                                     Header->Range[Index].FirstBlock + DivU64x32 (Offset, BlockSize), Size,
+                                     (VOID *)(UINTN)(Header->Range[Index].Base + Offset));
+      if (EFI_ERROR (Status)) {
+        DEBUG ((DEBUG_ERROR, "Woa64PostMortem: write at 0x%lx failed: %r (skipped)\n",
+                Header->Range[Index].Base + Offset, Status));
+      }
+
+      Done += Size;
+      if ((Done % SIZE_512MB) == 0) {
+        DEBUG ((DEBUG_WARN, "Woa64PostMortem: %lu of %lu MiB\n", Done >> 20, Total >> 20));
+      }
+    }
+  }
+
+  BlockIo->FlushBlocks (BlockIo);
+  DEBUG ((DEBUG_WARN, "Woa64PostMortem: done, %lu MiB in %u ranges written to \"%s\"\n", Done >> 20,
+          Header->RangeCount, DUMP_PARTITION));
+
+Reset:
+  DEBUG ((DEBUG_WARN, "Woa64PostMortem: resetting\n"));
+  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+}
+
+EFI_STATUS
+EFIAPI
+Woa64PostMortemDxeEntry (
+  IN EFI_HANDLE        ImageHandle,
+  IN EFI_SYSTEM_TABLE  *SystemTable
+  )
+{
+  DEBUG ((DEBUG_WARN, "Woa64PostMortem: armed: RAM goes to \"%s\" at ReadyToBoot\n", DUMP_PARTITION));
+  return gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, OnReadyToBoot, NULL, &gEfiEventReadyToBootGuid,
+                             &mReadyToBootEvent);
+}

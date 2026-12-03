@@ -41,5 +41,8 @@
 !if $(WOA64_USB_LOG) == TRUE
   INF akitawoa64Pkg/Drivers/Woa64UsbSerialDxe/Woa64UsbSerialDxe.inf
 !endif
+!if $(WOA64_POSTMORTEM) == TRUE
+  INF akitawoa64Pkg/Drivers/Woa64PostMortemDxe/Woa64PostMortemDxe.inf
+!endif
   INF MdeModulePkg/Universal/SerialDxe/SerialDxe.inf
   INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
