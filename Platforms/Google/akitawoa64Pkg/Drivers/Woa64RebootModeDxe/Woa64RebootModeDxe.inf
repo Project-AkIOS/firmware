@@ -1,6 +1,7 @@
 ##
 #  Bring-up: sets the bootloader's reboot mode to "bootloader" just before ExitBootServices, so a reset after the
-#  hand-off to the OS lands in fastboot with DRAM intact. Built only with WOA64_RESET_TO_FASTBOOT = TRUE.
+#  hand-off to the OS lands in fastboot with DRAM intact;
+#  logs ResetSystem calls from boot applications. Built only with WOA64_RESET_TO_FASTBOOT = TRUE.
 #
 #  Copyright (c) 2026, AkIOS contributors.
 #  SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -27,9 +28,14 @@
   DebugLib
   UefiBootServicesTableLib
   UefiDriverEntryPoint
+  UefiRuntimeServicesTableLib
 
 [Guids]
   gEfiEventBeforeExitBootServicesGuid   ## CONSUMES
+  gEfiEventExitBootServicesGuid         ## CONSUMES
+
+[Protocols]
+  gEfiResetArchProtocolGuid             ## CONSUMES (depex: gRT->ResetSystem is the real one)
 
 [Depex]
-  TRUE
+  gEfiResetArchProtocolGuid
