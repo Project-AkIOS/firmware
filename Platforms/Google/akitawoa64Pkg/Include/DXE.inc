@@ -48,5 +48,8 @@
 !if $(WOA64_RESET_TO_FASTBOOT) == TRUE
   INF akitawoa64Pkg/Drivers/Woa64RebootModeDxe/Woa64RebootModeDxe.inf
 !endif
+!if $(WOA64_EL2MON) == TRUE
+  INF akitawoa64Pkg/Drivers/Woa64El2MonitorDxe/Woa64El2MonitorDxe.inf
+!endif
   INF MdeModulePkg/Universal/SerialDxe/SerialDxe.inf
   INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf

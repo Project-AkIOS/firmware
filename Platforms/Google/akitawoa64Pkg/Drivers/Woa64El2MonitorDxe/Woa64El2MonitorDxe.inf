@@ -1,0 +1,43 @@
+##
+#  A small EL2 monitor under Windows: the OS loader drops to EL1 at ExitBootServices, PSCI calls, WFI (where CPUs
+#  idle) and the first MMU register writes trap to EL2 and are logged to pstore (console-ramoops-0).
+#
+#  Copyright (c) 2026, AkIOS contributors.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010019
+  BASE_NAME      = Woa64El2MonitorDxe
+  FILE_GUID      = 6F2D8A43-1B97-4C5E-A0D3-5E81B7C29F64
+  MODULE_TYPE    = DXE_RUNTIME_DRIVER
+  VERSION_STRING = 0.1
+  ENTRY_POINT    = Woa64El2MonitorEntry
+
+[Sources]
+  Woa64El2MonitorDxe.c
+  El2Monitor.S
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEfiLoadedImageProtocolGuid   ## CONSUMES
+
+[Guids]
+  gEfiEventReadyToBootGuid      ## CONSUMES
+
+[Depex]
+  TRUE
+
+[BuildOptions]
+  # the EL2 paths run under the OS: they must not touch its FP/SIMD registers
+  *_*_AARCH64_CC_FLAGS = -mgeneral-regs-only
