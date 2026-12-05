@@ -1,5 +1,5 @@
 ##
-#  Bring-up post-mortem: after a dead Windows boot, dumps RAM to the ios_data partition and logs ntoskrnl's
+#  Bring-up post-mortem: after a dead Windows boot, dumps RAM to the Data partition (overwriting it) and logs ntoskrnl's
 #  KiBugCheckData, then resets (no OS boot). Built only with WOA64_POSTMORTEM = TRUE.
 #
 #  Copyright (c) 2026, AkIOS contributors.

@@ -36,7 +36,7 @@
   #   WOA64_RTC_BASE: the firmware clock's date at counter 0, Unix seconds (Woa64RtcLib); 1472731200 = 2016-09-01
   #   12:00:00 UTC, inside the 14901 build's development certificate (2015-10-28 to 2017-01-28)
   DEFINE WOA64_RTC_BASE          = 1472731200
-  #   WOA64_POSTMORTEM: bring-up post-mortem image: dump RAM to ios_data at ReadyToBoot, log ntoskrnl's
+  #   WOA64_POSTMORTEM: bring-up post-mortem image: dump RAM to Data at ReadyToBoot (overwrites it), log ntoskrnl's
   #   KiBugCheckData, reset; boots no OS. FALSE for the normal image (tools: build it as a separate image)
   DEFINE WOA64_POSTMORTEM        = FALSE
   #   WOA64_RESET_TO_FASTBOOT: bring-up: set the reboot mode to "bootloader" before ExitBootServices, so a

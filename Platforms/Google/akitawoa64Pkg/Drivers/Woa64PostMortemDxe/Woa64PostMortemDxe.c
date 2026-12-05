@@ -1,12 +1,12 @@
 /**
-  Post-mortem of a dead Windows boot: a full RAM dump to the ios_data partition.
+  Post-mortem of a dead Windows boot: a full RAM dump to the Data partition (overwriting what is there).
 
   Bring-up only, in a separate woa64 firmware image (WOA64_POSTMORTEM = TRUE), RAM-booted with fastboot right after a
   Windows boot died and the phone warm-reset into fastboot (the watchdog's reset keeps DRAM; booting Android would
   not). At ReadyToBoot (the storage stack is up) it:
   1. looks for the 14901 ntoskrnl image in system memory (its PE header: TimeDateStamp + SizeOfImage) and logs its
      physical base and KiBugCheckData (rva 0x2C19A0): a bugcheck or a hang, answered in the pstore log;
-  2. writes every system-memory range of the GCD map, raw, to the ios_data partition (an iOS volume: the firmware may
+  2. writes every system-memory range of the GCD map, raw, to the Data partition (a Windows volume: the firmware may
      write it): block 0 is a header ("AKWPDUMP", then { base, length, first block } per range), data from block 1;
   3. resets the phone (cold), so it comes back in Android, where the dump is read from the partition.
   The memory this firmware itself occupies is lost, the rest is what the dead OS left. The watchdogs are reloaded by
@@ -33,7 +33,7 @@
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
 
-#define DUMP_PARTITION      L"ios_data"
+#define DUMP_PARTITION      L"Data"
 #define DUMP_MAGIC          SIGNATURE_64 ('A', 'K', 'W', 'P', 'D', 'U', 'M', 'P')
 #define DUMP_CHUNK          SIZE_4MB
 #define DUMP_MAX_RANGES     64
@@ -143,7 +143,7 @@ KickWatchdogs (
 }
 
 //
-// The ios_data partition's BlockIo (the partition driver puts PartitionInfo and BlockIo on the same handle)
+// The Data partition's BlockIo (the partition driver puts PartitionInfo and BlockIo on the same handle)
 //
 STATIC
 EFI_BLOCK_IO_PROTOCOL *
@@ -247,7 +247,7 @@ OnReadyToBoot (
 
   // This callback never returns (it resets), so drop from TPL_CALLBACK to TPL_APPLICATION: the protocol-notify
   // callbacks that connecting the partitions triggers (ZumaUfsDxe builds its write whitelist in one) only run below
-  // TPL_CALLBACK. At TPL_CALLBACK the whitelist stayed empty and the write to ios_data was refused.
+  // TPL_CALLBACK. At TPL_CALLBACK the whitelist stayed empty and the write to the dump partition was refused.
   gBS->RestoreTPL (TPL_APPLICATION);
   KickWatchdogs ();
   DEBUG ((DEBUG_WARN, "Woa64PostMortem: post-mortem firmware: dumping RAM, then resetting (no OS boot)\n"));
