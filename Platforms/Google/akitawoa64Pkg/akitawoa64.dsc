@@ -84,6 +84,8 @@
   # Memory Libraries
   #
   MemoryMapLib|akitawoa64Pkg/Library/Woa64MemoryMapLib/Woa64MemoryMapLib.inf
+  # debug text to pstore only, never onto the panel (keeps the logo through ExitBootServices)
+  SerialPortLib|akitawoa64Pkg/Library/Woa64PstoreSerialPortLib/Woa64PstoreSerialPortLib.inf
   # the clock: a 2016 date (WOA64_RTC_BASE) plus the arch counter, in place of SiliciumPkg's null library
   RealTimeClockLib|akitawoa64Pkg/Library/Woa64RtcLib/Woa64RtcLib.inf
 

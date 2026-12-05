@@ -1,0 +1,14 @@
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = Woa64PstoreSerialPortLib
+  FILE_GUID                      = 2D8F61B4-7C93-4E0A-B5D2-91E4C07A3F68
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = SerialPortLib
+
+[Sources]
+  Woa64PstoreSerialPortLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  ZumaPkg/ZumaPkg.dec
