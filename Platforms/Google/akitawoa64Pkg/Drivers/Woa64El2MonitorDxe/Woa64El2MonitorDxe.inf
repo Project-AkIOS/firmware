@@ -31,9 +31,13 @@
 
 [Protocols]
   gEfiLoadedImageProtocolGuid   ## CONSUMES
+  gEfiGraphicsOutputProtocolGuid ## CONSUMES
+  gEfiCpuArchProtocolGuid       ## CONSUMES
 
 [Guids]
   gEfiEventReadyToBootGuid      ## CONSUMES
+  gEfiEventBeforeExitBootServicesGuid ## CONSUMES
+  gEfiEventExitBootServicesGuid ## CONSUMES
 
 [Depex]
   TRUE

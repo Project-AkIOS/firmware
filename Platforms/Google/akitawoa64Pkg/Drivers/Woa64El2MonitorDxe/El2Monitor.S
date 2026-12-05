@@ -22,6 +22,8 @@
 #define R_MAIR           0x18
 #define R_TTBR0          0x20
 #define R_VBAR           0x28
+#define R_VTCR           0x40
+#define R_VTTBR          0x48
 
 // CORE_SLOT (Woa64El2MonitorDxe.c): where a CPU enters Windows
 #define SLOT_SIZE        0x40
@@ -53,6 +55,13 @@ ASM_FUNC(Woa64El2Setup)
   ic    iallu
   dsb   ish
   isb
+  ldr   x10, [x9, #R_VTCR]          // stage 2 (used once HCR_EL2.VM is set, after ExitBootServices)
+  msr   vtcr_el2, x10
+  ldr   x10, [x9, #R_VTTBR]
+  msr   vttbr_el2, x10
+  isb
+  tlbi  vmalls12e1
+  dsb   ish
   ldr   x10, [x9, #R_HCR]
   msr   hcr_el2, x10
   mrs   x10, midr_el1               // EL1 reads of MIDR/MPIDR return these: the real values
@@ -68,7 +77,6 @@ ASM_FUNC(Woa64El2Setup)
   mov   x10, #0x33FF                // CPTR_EL2: RES1 bits only, no FP/SIMD/trace traps
   msr   cptr_el2, x10
   msr   hstr_el2, xzr
-  msr   vttbr_el2, xzr
   mrs   x10, pmcr_el0               // MDCR_EL2.HPMN = PMCR_EL0.N: EL1 sees every PMU counter, nothing trapped
   ubfx  x10, x10, #11, #5
   msr   mdcr_el2, x10

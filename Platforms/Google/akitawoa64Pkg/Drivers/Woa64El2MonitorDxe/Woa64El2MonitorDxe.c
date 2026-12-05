@@ -20,6 +20,8 @@
   - Once the kernel idles, reads of those registers trap as well (HCR_EL2.TRVM) and are emulated. The rare ones (TCR,
     SCTLR, TTBR1, MAIR...: a bugcheck saves them first thing) get a stack trace: frame-pointer chain resolved to PE
     images found in guest memory, and the top of the stack. Finding ntoskrnl gives KiBugCheckData, logged once set.
+  - After ExitBootServices stage 2 is on (HCR_EL2.VM): an identity map without the UFS host's register pages, so
+    every access the OS makes to them faults to EL2, is done there and logged (polls folded into a count).
   Every 5 s a summary line gives each CPU's counters (WFI wakes by interrupt and the INTIDs pending, trapped reads)
   and last trap address: a CPU that stops trapping shows there.
 
@@ -44,6 +46,9 @@
 #include <Library/DebugLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Protocol/LoadedImage.h>
+#include <Protocol/GraphicsOutput.h>
+#include <Protocol/Cpu.h>
+#include <Protocol/SimpleTextOut.h>
 
 #define NCPU              9                    // akita: MPIDR Aff1 0..8
 #define EL2_STACK_SIZE    0x4000               // as El2Monitor.S
@@ -53,8 +58,8 @@
 #define CON_SIGNATURE     0x43474244u          // "DBGC"
 #define CON_DATA_SIZE     ((UINT32)(CON_SIZE - 12))
 
-#define TVM_BUDGET_BOOT   600                 // MMU register writes logged on the boot CPU (loader + kernel)
-#define TVM_BUDGET        40                   // ... on the others
+#define TVM_BUDGET_BOOT   60                  // MMU register writes logged on the boot CPU (loader + kernel)
+#define TVM_BUDGET        12                   // ... on the others
 #define SUSPEND_BUDGET    30                   // CPU_SUSPEND calls logged per CPU
 #define OTHER_BUDGET      30                   // unexpected traps logged per CPU
 #define SUMMARY_PERIOD    (5 * CNT_FREQ)
@@ -67,6 +72,13 @@
 #define HCR_RW            (1ULL << 31)
 #define HCR_TVM           (1ULL << 26)
 #define HCR_TRVM          (1ULL << 30)
+#define HCR_VM            (1ULL << 0)
+#define HVC_STAGE2        0x4158               // the boot CPU after ExitBootServices: stage 2 on (UFS MMIO traps)
+#define HVC_WDT_HANDOFF   0x4159               // Woa64Wdt.sys: Windows feeds the watchdogs now (x0 = armed ones)
+#define HVC_TRACE         0x415A               // a Woa64 driver's bring-up trace point: x0 = 4-char tag, x1/x2 = values
+#define TRACE_HVC_BUDGET  200
+#define UFS_BLOCK         0x13200000ULL        // the 2 MiB block holding the UFS host (DSDT UFS0)
+#define UFS_LOG_BUDGET    16000                // UFS accesses logged (repeats of the same access are counted)
 #define HCR_TSC           (1ULL << 19)
 #define HCR_TWI           (1ULL << 13)
 #define HCR_APK           (1ULL << 40)
@@ -88,6 +100,8 @@ typedef struct {
   UINT64    Vbar;
   UINT64    Trampoline;
   UINT64    T0;                                // the counter at the drop: log times count from here
+  UINT64    Vtcr;                              // stage 2: identity map with the UFS host's pages left out
+  UINT64    Vttbr;
 } EL2_REGS;                                    // offsets as El2Monitor.S
 
 typedef struct {
@@ -132,13 +146,47 @@ typedef struct {
   UINT32    TimeStamp;
 } GUEST_MODULE;
 
+typedef struct {
+  UINT64    Ipa;                               // the last UFS access on this CPU, for folding polls
+  UINT64    Value;
+  UINT64    Pc;
+  UINT32    Write;
+  UINT32    Repeat;
+} UFS_LAST;
+
+STATIC UINT64           mS2L1[512] __attribute__ ((aligned (4096)));
+STATIC UINT64           mS2L2[512] __attribute__ ((aligned (4096)));
+STATIC UINT64           mS2L3[512] __attribute__ ((aligned (4096)));
+STATIC UFS_LAST         mUfsLast[NCPU];
+STATIC volatile UINT32  mUfsLogged;
+STATIC volatile UINT64  mUfsTotal;
 STATIC CORE_STAT        mCoreStat[NCPU];
 STATIC GUEST_MODULE     mModule[24];
 STATIC UINT32           mModuleCount;
 STATIC volatile UINT32  mModLock;
 STATIC UINT64           mBugCheckPa;           // KiBugCheckData's physical address, once ntoskrnl is found
 STATIC UINT32           mBugCheckLogged;
+STATIC UINT64           mBugCheckTime;                    // cntpct when the bugcheck was seen (0: none)
+STATIC UINT32           mBugCheckLater;                   // after-bugcheck display samples done (+5 s, +30 s)
 STATIC UINT64           mNtBase;
+
+#define WDT_KICK_BUDGET  300
+STATIC UINT32           mWdtKicks;
+STATIC UINT64           mWdtLastKick;
+STATIC BOOLEAN          mWdtWindows;          // Woa64Wdt.sys took over: no more kicks here, WTCNT logged instead
+
+// a boot that neither crashes nor resets would only end with a long-press (a cold reset that wipes the ramoops log):
+// after PLANNED_RESET_S seconds of OS time the monitor logs a last snapshot and fires the APC watchdog itself (warm)
+#define PLANNED_RESET_S  240
+STATIC UINT64           mOsStart;
+STATIC BOOLEAN          mPlannedReset;
+
+STATIC
+VOID
+NtPatchUnpredictable (
+  UINTN   Cpu,
+  UINT64  NtBase
+  );
 STATIC UINT64           mLastKernelMsr;        // a kernel address (the last trapped MMU register write there)
 STATIC volatile UINT32  mLogLock;
 STATIC UINT64           mLastSummary;
@@ -370,6 +418,130 @@ CheckBugCheck (
 
 STATIC
 VOID
+LogSvc (
+  UINTN  Cpu
+  );
+
+// The display as Windows leaves it: DECON0's trigger (the firmware unmasks the hardware trigger, TRIG_CON 0x3061, so
+// DECON0 sends the framebuffer to the command-mode panel at every TE; 0x3070 is the masked value the bootloader left)
+// and what is drawn in the GOP framebuffer the firmware handed over (1080 x 2400 x 32 at 0xFAC00000), sampled every
+// 8th pixel of every 16th line: is it black, the boot screen, or a bugcheck screen that never reaches the panel?
+#define DECON0_BASE  0x19470000ULL
+#define FB_BASE      0xFAC00000ULL
+#define FB_WIDTH     1080
+#define FB_HEIGHT    2400
+
+// How the display fetches the framebuffer: DPUF0's SysMMU (0x19840000, VM0 block +0x8000), its S2MPU (0x19870000)
+// and DPP DMA channel 0's source address (0x19900040): does the OS change the path the display reads through?
+STATIC
+VOID
+LogDpuMmu (
+  UINTN        Cpu,
+  CONST CHAR8  *When
+  )
+{
+  // boot 52: the SysMMU (CTRL 0) and the S2MPU (CTRL0 0) are both off and DMA channel 0 reads 0xFAC00000 directly;
+  // a wider S2MPU read (+0x110 on) returned noise and raised an SError, so only these four words are read now
+  Log (Cpu, "dpu (%s): sysmmu CTRL %x, VM0 CTRL %x, s2mpu CTRL0 %x, dpp0 base %x", When,
+       (UINT64)*(volatile UINT32 *)(UINTN)0x19840000ULL, (UINT64)*(volatile UINT32 *)(UINTN)0x19848000ULL,
+       (UINT64)*(volatile UINT32 *)(UINTN)0x19870000ULL, (UINT64)*(volatile UINT32 *)(UINTN)0x19900040ULL);
+}
+
+// (display test) red, green and blue bars over the top 240 lines of the framebuffer, cleaned to DRAM: the display
+// DMA reads DRAM, not the caches. On the panel while Windows runs = the display path works, Windows draws nothing.
+STATIC
+VOID
+__attribute__ ((unused))
+PaintTestBars (
+  UINTN  Cpu
+  )
+{
+  volatile UINT32  *Fb = (volatile UINT32 *)(UINTN)FB_BASE;
+  UINT32           Color;
+  UINTN            I;
+  UINT64           Line;
+
+  for (I = 0; I < 240 * FB_WIDTH; I++) {
+    Color = (I < 80 * FB_WIDTH) ? 0xFF0000 : (I < 160 * FB_WIDTH) ? 0x00FF00 : 0x0000FF;
+    Fb[I] = Color;
+  }
+
+  for (Line = FB_BASE; Line < FB_BASE + 240 * FB_WIDTH * 4; Line += 64) {
+    __asm__ volatile ("dc civac, %0" : : "r" (Line) : "memory");
+  }
+
+  __asm__ volatile ("dsb sy" : : : "memory");
+  Log (Cpu, "display: test bars painted (red/green/blue, top 240 lines) and cleaned to DRAM");
+}
+
+STATIC
+VOID
+LogDisplay (
+  UINTN        Cpu,
+  CONST CHAR8  *When
+  )
+{
+  volatile UINT32  *Decon = (volatile UINT32 *)(UINTN)DECON0_BASE;
+  volatile UINT32  *Fb    = (volatile UINT32 *)(UINTN)FB_BASE;
+  UINT32           Color[4] = { 0, 0, 0, 0 };
+  UINT32           Hits[4]  = { 0, 0, 0, 0 };
+  UINT32           Other    = 0;
+  UINT32           NonBlack = 0;
+  UINT32           Samples  = 0;
+  UINT32           Hash     = 0;
+  UINT32           Pixel;
+  UINTN            X;
+  UINTN            Y;
+  UINTN            K;
+
+  // the monitor reads the framebuffer through its write-back alias while Windows and the firmware write it
+  // non-cacheable: clean+invalidate each sampled line first, so the sample is what DRAM (and the panel) holds
+  for (Y = 0; Y < FB_HEIGHT; Y += 16) {
+    for (X = 0; X < FB_WIDTH; X += 8) {
+      __asm__ volatile ("dc civac, %0\n dsb sy" : : "r" ((FB_BASE + (Y * FB_WIDTH + X) * 4) & ~63ULL) : "memory");
+      Pixel = Fb[Y * FB_WIDTH + X] & 0xFFFFFF;
+      Samples++;
+      Hash = Hash * 31 + Pixel;
+      if (Pixel != 0) {
+        NonBlack++;
+      }
+
+      for (K = 0; K < 4; K++) {
+        if (Hits[K] == 0) {
+          Color[K] = Pixel;
+          Hits[K]  = 1;
+          break;
+        }
+
+        if (Color[K] == Pixel) {
+          Hits[K]++;
+          break;
+        }
+      }
+
+      if (K == 4) {
+        Other++;
+      }
+    }
+  }
+
+  Log (Cpu, "display (%s): DECON0 TRIG_CON %x; regs +0 %x %x %x %x %x %x %x %x", When, (UINT64)Decon[0x30 / 4],
+       (UINT64)Decon[0], (UINT64)Decon[1], (UINT64)Decon[2], (UINT64)Decon[3], (UINT64)Decon[4], (UINT64)Decon[5],
+       (UINT64)Decon[6], (UINT64)Decon[7]);
+  Log (Cpu, "display (%s): fb %d samples, %d not black, hash %x; colors %x x%d, %x x%d, %x x%d, %x x%d, others %d",
+       When, (UINT64)Samples, (UINT64)NonBlack, (UINT64)Hash, (UINT64)Color[0], (UINT64)Hits[0], (UINT64)Color[1],
+       (UINT64)Hits[1], (UINT64)Color[2], (UINT64)Hits[2], (UINT64)Color[3], (UINT64)Hits[3], (UINT64)Other);
+  LogDpuMmu (Cpu, When);
+}
+
+STATIC
+VOID
+UfsFlushRepeat (
+  UINTN  Cpu
+  );
+
+STATIC
+VOID
 Summary (
   UINTN  Cpu
   )
@@ -383,6 +555,23 @@ Summary (
 
   mLastSummary = Now;
   CheckBugCheck (Cpu);
+
+  // after a bugcheck: does Windows draw its bugcheck screen? sample at +5 s and +30 s, then push every cache line of
+  // the framebuffer to DRAM and sample again; a change (and a screen on the panel) means it drew into a cacheable map
+  if ((mBugCheckTime != 0) && (mBugCheckLater < 2) &&
+      (Now - mBugCheckTime >= (mBugCheckLater == 0 ? 5 : 30) * CNT_FREQ)) {
+    UINT64  Line;
+
+    mBugCheckLater++;
+    LogDisplay (Cpu, mBugCheckLater == 1 ? "bugcheck +5 s" : "bugcheck +30 s");
+    for (Line = FB_BASE; Line < FB_BASE + FB_WIDTH * FB_HEIGHT * 4; Line += 64) {
+      __asm__ volatile ("dc civac, %0" : : "r" (Line) : "memory");
+    }
+
+    __asm__ volatile ("dsb sy" : : : "memory");
+    LogDisplay (Cpu, mBugCheckLater == 1 ? "bugcheck +5 s, after civac" : "bugcheck +30 s, after civac");
+  }
+  Log (Cpu, "summary: ufs accesses %d (%d logged)", mUfsTotal, (UINT64)mUfsLogged);
   for (Index = 0; Index < NCPU; Index++) {
     CORE_SLOT  *S  = &mCoreSlot[Index];
     CORE_STAT  *St = &mCoreStat[Index];
@@ -472,6 +661,84 @@ GuestRead32 (
   return TRUE;
 }
 
+// Exception tracing (bring-up): a hardware breakpoint on ntoskrnl's __C_specific_handler, the SEH handler every
+// caught kernel exception passes through. MDCR_EL2.TDE routes the breakpoint to EL2 -- and also traps the OS's own
+// debug register accesses, which are emulated here as RAZ/WI (MDSCR_EL1 kept as a shadow). Each hit logs the
+// EXCEPTION_RECORD and the faulting CONTEXT, then the breakpoint is off on that CPU until its next WFI trap.
+#define NT_CSPECIFIC_RVA  0x38DE8ULL           // 14901 ntoskrnl.exe: RtlpExecuteHandlerForException (every handler call)
+#define EXC_LOG_BUDGET    80
+#define MDCR_TDE          (1ULL << 8)
+STATIC UINT64           mBpVa;                 // the breakpoint's VA once ntoskrnl is found
+STATIC UINT64           mBp1Va;                // breakpoint 1: nt FUN_1404a0b18 (image load config check)
+STATIC UINT32           mLcfgLogged;
+#define NT_LCFG_RVA       0x90BB0ULL      // KeBugCheckEx
+#define BCR_ON            ((0xFULL << 5) | (1ULL << 1) | 1)
+STATIC UINT32           mExcLogged;
+STATIC UINT64           mMdscrShadow[NCPU];
+STATIC BOOLEAN          mBpArmed[NCPU];
+
+STATIC
+VOID
+BpArm (
+  UINTN  Cpu
+  )
+{
+  UINT64  Mdscr;
+
+  if ((mBpVa == 0) || mBpArmed[Cpu] || (mExcLogged >= EXC_LOG_BUDGET)) {
+    return;
+  }
+
+  __asm__ volatile ("msr oslar_el1, xzr\n isb" : : : "memory");          // OS lock off
+  __asm__ volatile ("msr dbgbvr0_el1, %0" : : "r" (mBpVa));
+  __asm__ volatile ("msr dbgbvr1_el1, %0" : : "r" (mBp1Va));
+  __asm__ volatile ("msr dbgbcr1_el1, %0" : : "r" (BCR_ON));
+  __asm__ volatile ("msr dbgbcr0_el1, %0" : : "r" ((0xFULL << 5) | (1ULL << 1) | 1));   // BAS all, PMC EL1, on
+  __asm__ volatile ("mrs %0, mdscr_el1" : "=r" (Mdscr));
+  __asm__ volatile ("msr mdscr_el1, %0" : : "r" (Mdscr | (1ULL << 15)));                // MDE
+  __asm__ volatile ("mrs %0, mdcr_el2" : "=r" (Mdscr));
+  __asm__ volatile ("msr mdcr_el2, %0\n isb" : : "r" (Mdscr | MDCR_TDE) : "memory");
+  mBpArmed[Cpu] = TRUE;
+  {
+    UINT64  B, C, D;
+
+    __asm__ volatile ("mrs %0, dbgbvr0_el1\n mrs %1, dbgbcr0_el1\n mrs %2, mdscr_el1" : "=r" (B), "=r" (C), "=r" (D));
+    Log (Cpu, "exception trace armed: bvr %x bcr %x mdscr %x mdcr %x oslsr %x", B, C, D, READ_SYSREG (mdcr_el2), READ_SYSREG (oslsr_el1));
+  }
+}
+
+STATIC
+VOID
+BpDisarm (
+  UINTN  Cpu
+  )
+{
+  __asm__ volatile ("msr dbgbcr0_el1, xzr\n msr dbgbcr1_el1, xzr\n isb" : : : "memory");
+  mBpArmed[Cpu] = FALSE;
+}
+
+STATIC
+UINT64
+G64 (
+  UINT64  Va
+  )
+{
+  UINT64  V;
+
+  return GuestRead64 (Va, &V) ? V : 0xBADBADBADULL;
+}
+
+STATIC
+UINT64
+G32 (
+  UINT64  Va
+  )
+{
+  UINT32  V;
+
+  return GuestRead32 (Va, &V) ? V : 0xBADBADULL;
+}
+
 //
 // The PE image a guest address lies in: its headers, found by walking down from the address (cached). Finding
 // ntoskrnl gives KiBugCheckData.
@@ -532,12 +799,445 @@ ModuleOf (
     Log (Cpu, "module at %x, size %x, timestamp %x", P, (UINT64)Size, (UINT64)Ts);
     if ((Ts == NT_TIMESTAMP) && (mBugCheckPa == 0) && GuestPa (P + NT_BUGCHECK_RVA, &mBugCheckPa)) {
       mNtBase = P;
+      mBp1Va  = P + NT_LCFG_RVA;
+      mBpVa   = P + NT_CSPECIFIC_RVA;                    // exception tracing (BpArm at each CPU's next WFI)
       Log (Cpu, "ntoskrnl found: KiBugCheckData at %x (pa %x)", P + NT_BUGCHECK_RVA, mBugCheckPa);
+      NtPatchUnpredictable (Cpu, P);
     }
   }
 
   __atomic_store_n (&mModLock, 0, __ATOMIC_RELEASE);
   return Found;
+}
+
+//
+// ntoskrnl 14901 has one CONSTRAINED UNPREDICTABLE instruction: "str x12, [x12, #0x10]!" (a store with writeback
+// whose data register is its base) at RVA 0x4BBC4, in a loop that links 63 list nodes. The cores it was built for
+// store the pre-writeback value; the Tensor G3 cores treat it as undefined (bugcheck 0x7E, C000001D). The loop is
+// rewritten in place, same length and same effect (x8 and x13 are dead after it):
+//   add x8, x13, #8 / str x8, [x13], #16 / sub w9, w9, #1 / str x12, [x12, #16]! / cbnz w9
+//   add x8, x12, #16 / stp x8, x12, [x12, #8] / sub w9, w9, #1 / mov x12, x8      / cbnz w9
+//
+STATIC
+VOID
+NtPatchUnpredictable (
+  UINTN   Cpu,
+  UINT64  NtBase
+  )
+{
+  STATIC CONST UINT32  Old[5] = { 0x910021A8, 0xF80105A8, 0x51000529, 0xF8010D8C, 0x35FFFF89 };
+  STATIC CONST UINT32  New[5] = { 0x91004188, 0xA900B188, 0x51000529, 0xAA0803EC, 0x35FFFF89 };
+  UINT64               Pa[5];
+  UINT32               Index;
+
+  for (Index = 0; Index < 5; Index++) {
+    if (!GuestPa (NtBase + 0x4BBB8 + Index * 4, &Pa[Index]) || (*(volatile UINT32 *)(UINTN)Pa[Index] != Old[Index])) {
+      Log (Cpu, "ntoskrnl patch: word %d at +%x is not as expected (%x): not patched", (UINT64)Index,
+           (UINT64)(0x4BBB8 + Index * 4), Pa[Index] ? (UINT64)*(volatile UINT32 *)(UINTN)Pa[Index] : 0);
+      return;
+    }
+  }
+
+  for (Index = 0; Index < 5; Index++) {
+    if (New[Index] != Old[Index]) {
+      *(volatile UINT32 *)(UINTN)Pa[Index] = New[Index];
+      __asm__ volatile ("dc cvau, %0" : : "r" (Pa[Index]) : "memory");
+    }
+  }
+
+  __asm__ volatile ("dsb ish\n ic ialluis\n dsb ish\n isb" : : : "memory");
+  Log (Cpu, "ntoskrnl patch: str x12, [x12, #0x10]! loop at +4bbb8 rewritten (pa %x)", Pa[0]);
+}
+
+//
+// The processes Windows has, to see how far it booted: from PsInitialSystemProcess (export, RVA 0x321218) along
+// EPROCESS.ActiveProcessLinks. ImageFileName is at +0x3F8 (PsGetProcessImageFileName); the list's offset is found
+// at run time (a LIST_ENTRY whose neighbours link back and carry a printable name), UniqueProcessId 8 bytes before.
+//
+#define NT_SYSPROC_RVA   0x321218
+#define EP_NAME          0x3F8
+
+STATIC
+BOOLEAN
+EpName (
+  UINT64  Ep,
+  CHAR8   *Out
+  )
+{
+  UINT64  Pa;
+  UINT32  Index;
+  CHAR8   Ch;
+
+  for (Index = 0; Index < 15; Index++) {
+    if (!GuestPa (Ep + EP_NAME + Index, &Pa)) {
+      return FALSE;
+    }
+
+    Ch = *(volatile CHAR8 *)(UINTN)Pa;
+    if (Ch == 0) {
+      break;
+    }
+
+    if ((Ch < 0x20) || (Ch >= 0x7F)) {
+      return FALSE;
+    }
+
+    Out[Index] = Ch;
+  }
+
+  Out[Index] = 0;
+  return Index >= 2;
+}
+
+// a user address of another process: walk its page tables (4 KiB granule, 48-bit VA, 4 levels) from the DirectoryTableBase
+// in software; DRAM only, so a paged-out or device page just fails
+STATIC
+BOOLEAN
+DramPa (
+  UINT64  Pa
+  )
+{
+  UINT64  Gib = Pa >> 30;
+
+  return ((Gib >= 2) && (Gib < 4)) || ((Gib >= 34) && (Gib < 42));
+}
+
+STATIC
+BOOLEAN
+SpaceRead64 (
+  UINT64  Dtb,
+  UINT64  Va,
+  UINT64  *Value
+  )
+{
+  UINT64  Table = Dtb & 0x0000FFFFFFFFF000ULL;
+  UINT64  Desc;
+  UINT64  Pa;
+  UINTN   Level;
+
+  if ((Va & 7) != 0) {
+    return FALSE;
+  }
+
+  for (Level = 0; Level < 4; Level++) {
+    UINTN  Shift = 39 - 9 * Level;
+
+    if (!DramPa (Table)) {
+      return FALSE;
+    }
+
+    Desc = *(volatile UINT64 *)(UINTN)(Table + ((Va >> Shift) & 0x1FF) * 8);
+    if ((Desc & 1) == 0) {
+      return FALSE;
+    }
+
+    if ((Level == 3) || ((Desc & 2) == 0)) {                 // page, or a block at level 1/2
+      if ((Level == 0) || ((Level == 3) && ((Desc & 2) == 0))) {
+        return FALSE;
+      }
+
+      Pa = (Desc & 0x0000FFFFFFFFF000ULL & ~((1ULL << Shift) - 1)) | (Va & ((1ULL << Shift) - 1));
+      if (!DramPa (Pa)) {
+        return FALSE;
+      }
+
+      *Value = *(volatile UINT64 *)(UINTN)Pa;
+      return TRUE;
+    }
+
+    Table = Desc & 0x0000FFFFFFFFF000ULL;
+  }
+
+  return FALSE;
+}
+
+// PEB (EPROCESS+0x3A0, PsGetProcessPeb on 14901 ARM64) -> ProcessParameters (+0x20) -> CommandLine (+0x70)
+STATIC
+VOID
+LogCommandLine (
+  UINTN   Cpu,
+  UINT64  Eprocess,
+  UINT64  Dtb
+  )
+{
+  UINT64  Peb = 0;
+  UINT64  Params;
+  UINT64  Us;
+  UINT64  Buffer;
+  UINT64  Q;
+  CHAR8   Line[121];
+  UINTN   Len;
+  UINTN   I;
+
+  if (!GuestRead64 (Eprocess + 0x3A0, &Peb) || (Peb == 0) || !SpaceRead64 (Dtb, Peb + 0x20, &Params) ||
+      !SpaceRead64 (Dtb, Params + 0x70, &Us) || !SpaceRead64 (Dtb, Params + 0x78, &Buffer))
+  {
+    return;
+  }
+
+  Len = (UINTN)(Us & 0xFFFF) / 2;
+  if (Len > 120) {
+    Len = 120;
+  }
+
+  for (I = 0; I < Len; I++) {
+    UINT16  C;
+
+    if (((I == 0) || (((Buffer + I * 2) & 7) == 0)) && !SpaceRead64 (Dtb, (Buffer + I * 2) & ~7ULL, &Q)) {
+      break;
+    }
+
+    C       = (UINT16)(Q >> (((Buffer + I * 2) & 7) * 8));
+    Line[I] = ((C >= 0x20) && (C < 0x7F)) ? (CHAR8)C : '?';
+  }
+
+  Line[I] = 0;
+  Log (Cpu, "      cmd: %s", Line);
+}
+
+// a user string (UNICODE_STRING at Us) of another process into Out (ASCII, '?' for the rest)
+STATIC
+UINTN
+SpaceUnicode (
+  UINT64  Dtb,
+  UINT64  Us,
+  CHAR8   *Out,
+  UINTN   Size
+  )
+{
+  UINT64  Hdr;
+  UINT64  Buffer;
+  UINT64  Q = 0;
+  UINTN   Len;
+  UINTN   I;
+
+  Out[0] = 0;
+  if (!SpaceRead64 (Dtb, Us, &Hdr) || !SpaceRead64 (Dtb, Us + 8, &Buffer)) {
+    return 0;
+  }
+
+  Len = (UINTN)(Hdr & 0xFFFF) / 2;
+  if (Len > Size - 1) {
+    Len = Size - 1;
+  }
+
+  for (I = 0; I < Len; I++) {
+    UINT16  C;
+
+    if (((I == 0) || (((Buffer + I * 2) & 7) == 0)) && !SpaceRead64 (Dtb, (Buffer + I * 2) & ~7ULL, &Q)) {
+      break;
+    }
+
+    C      = (UINT16)(Q >> (((Buffer + I * 2) & 7) * 8));
+    Out[I] = ((C >= 0x20) && (C < 0x7F)) ? (CHAR8)C : '?';
+  }
+
+  Out[I] = 0;
+  return I;
+}
+
+// PEB.Ldr (+0x18) -> InLoadOrderModuleList (+0x10); LDR_DATA_TABLE_ENTRY.BaseDllName at +0x58: which service DLLs a
+// svchost has loaded tells which of its services got as far as ServiceMain
+STATIC
+VOID
+LogModules (
+  UINTN   Cpu,
+  UINT64  Eprocess,
+  UINT64  Dtb
+  )
+{
+  UINT64  Peb = 0;
+  UINT64  Ldr;
+  UINT64  Head;
+  UINT64  Entry;
+  CHAR8   Line[150];
+  CHAR8   Name[40];
+  UINTN   Pos   = 0;
+  UINTN   Count = 0;
+  UINTN   Len;
+  UINTN   I;
+
+  if (!GuestRead64 (Eprocess + 0x3A0, &Peb) || (Peb == 0) || !SpaceRead64 (Dtb, Peb + 0x18, &Ldr) ||
+      !SpaceRead64 (Dtb, Ldr + 0x10, &Entry))
+  {
+    return;
+  }
+
+  Head = Ldr + 0x10;
+  while ((Entry != Head) && (Entry != 0) && (Count++ < 150)) {
+    Len = SpaceUnicode (Dtb, Entry + 0x58, Name, sizeof (Name));
+    if (Pos + Len + 2 >= sizeof (Line)) {
+      Line[Pos] = 0;
+      Log (Cpu, "      dll: %s", Line);
+      Pos = 0;
+    }
+
+    for (I = 0; I < Len; I++) {
+      Line[Pos++] = Name[I];
+    }
+
+    Line[Pos++] = ' ';
+    if (!SpaceRead64 (Dtb, Entry, &Entry)) {
+      break;
+    }
+  }
+
+  if (Pos != 0) {
+    Line[Pos] = 0;
+    Log (Cpu, "      dll: %s", Line);
+  }
+}
+
+STATIC
+VOID
+LogProcesses (
+  UINTN        Cpu,
+  CONST CHAR8  *Why
+  )
+{
+  CHAR8   Name[16];
+  UINT64  Sys = 0;
+  UINT64  Flink;
+  UINT64  Blink;
+  UINT64  Entry;
+  UINT64  Pid;
+  UINT64  Parent;
+  UINT64  Dtb;
+  UINT32  Links = 0;
+  UINT32  Off;
+  UINT32  Count;
+  BOOLEAN Periodic = (Why[0] == 'O');                         // OS+NNN snapshots: only processes not seen before
+  STATIC BOOLEAN  mListShown;
+  STATIC UINT64   mSeen[160];
+  STATIC UINTN    mSeenCount;
+  STATIC UINT64   mSeenPid[160];                              // for the "gone" lines: pid and name of each dtb seen
+  STATIC CHAR8    mSeenName[160][16];
+  STATIC BOOLEAN  mGone[160];
+  BOOLEAN         Present[160];
+  UINTN           G;
+
+  for (G = 0; G < 160; G++) {
+    Present[G] = FALSE;
+  }
+
+  if ((mNtBase == 0) || !GuestRead64 (mNtBase + NT_SYSPROC_RVA, &Sys) || !EpName (Sys, Name)) {
+    Log (Cpu, "processes (%s): no System process found", Why);
+    return;
+  }
+
+  // nt 14901 ARM64: PsGetProcessId reads EPROCESS+0x6B0 (pid 4 confirmed in boot 55), but +0x6B8 holds 0 there; so
+  // every LIST_ENTRY in System's EPROCESS (+0..+0x800) whose neighbour points back and is a named EPROCESS or the
+  // list head inside ntoskrnl is logged, and the first one is walked
+  {
+    UINT64  W[8];
+    UINT32  K;
+
+    for (K = 0; K < 8; K++) {
+      W[K] = 0;
+      GuestRead64 (Sys + 0x6A0 + K * 8, &W[K]);
+    }
+
+    if (!mListShown) {
+      Log (Cpu, "processes (%s): System %x +6a0: %x %x %x %x %x %x %x %x", Why, Sys, W[0], W[1], W[2], W[3], W[4], W[5],
+           W[6], W[7]);
+    }
+  }
+
+  for (Off = 0x8; Off < 0x800; Off += 8) {
+    BOOLEAN  Head;
+
+    if (!GuestRead64 (Sys + Off, &Flink) || (Flink < 0xFFFF800000000000ULL) || (Flink == Sys + Off) ||
+        !GuestRead64 (Flink + 8, &Blink) || (Blink != Sys + Off)) {
+      continue;
+    }
+
+    Head = (Flink >= mNtBase) && (Flink < mNtBase + 0x810000);
+    if (!Head && !EpName (Flink - Off, Name)) {
+      continue;
+    }
+
+    Pid = 0;
+    GuestRead64 (Sys + Off - 8, &Pid);
+    if (!mListShown) {
+      Log (Cpu, "processes (%s): candidate links +%x -> %x (%s), word before %x", Why, (UINT64)Off, Flink,
+           Head ? "list head in nt" : Name, Pid);
+    }
+    if (Links == 0) {
+      Links = Off;
+    }
+  }
+
+  if (Links == 0) {
+    Log (Cpu, "processes (%s): no process list candidate in System (%x)", Why, Sys);
+    return;
+  }
+
+  mListShown = TRUE;
+  Log (Cpu, "processes (%s): EPROCESS links at +%x", Why, (UINT64)Links);
+  for (Count = 0, Entry = Sys + Links; Count < 80; Count++) {
+    Pid    = 0;
+    Parent = 0;
+    GuestRead64 (Entry - Links + 0x6B0, &Pid);                // PsGetProcessId
+    GuestRead64 (Entry - Links + 0x390, &Parent);
+    if (!EpName (Entry - Links, Name)) {
+      Name[0] = '?';
+      Name[1] = 0;
+    }
+
+    Dtb = 0;
+    GuestRead64 (Entry - Links + 0x28, &Dtb);                  // KPROCESS.DirectoryTableBase (x64 layout)
+    {
+      UINTN    K;
+      BOOLEAN  Seen = FALSE;
+
+      for (K = 0; K < mSeenCount; K++) {
+        if ((mSeen[K] == Dtb) && (mSeenPid[K] == Pid)) {        // a recycled dtb with a new pid is a new process
+          Seen       = TRUE;
+          Present[K] = TRUE;
+        }
+      }
+
+      if (!Seen && (mSeenCount < 160)) {
+        mSeenPid[mSeenCount] = Pid;
+        CopyMem (mSeenName[mSeenCount], Name, 16);
+        mSeenName[mSeenCount][15] = 0;
+        Present[mSeenCount] = TRUE;
+        mSeen[mSeenCount++] = Dtb;
+      }
+
+      if (Periodic && Seen) {
+        goto NextProcess;
+      }
+    }
+
+    Log (Cpu, "  pid %d (parent %d) %s, dtb %x", Pid, Parent, Name, Dtb);
+    if (Pid > 4) {
+      LogCommandLine (Cpu, Entry - Links, Dtb);
+      if ((Why[0] == 'p') && (Name[0] == 's') && ((Name[1] == 'v') || (Name[1] == 'e'))) {   // planned reset: svchost, services
+        LogModules (Cpu, Entry - Links, Dtb);
+      }
+    }
+NextProcess:
+    if (!GuestRead64 (Entry, &Entry) || (Entry == Sys + Links) || (Entry < 0xFFFF800000000000ULL)) {
+      break;
+    }
+
+    if ((Entry >= mNtBase) && (Entry < mNtBase + 0x810000)) {   // the list head (in ntoskrnl), not an EPROCESS
+      if (!GuestRead64 (Entry, &Entry) || (Entry == Sys + Links)) {
+        break;
+      }
+    }
+  }
+
+  // processes seen before that are no longer in the list: exited (a service host that dies and restarts shows here)
+  if (Count < 80) {                                             // only after a complete walk
+    for (G = 0; G < mSeenCount; G++) {
+      if (!Present[G] && !mGone[G]) {
+        mGone[G] = TRUE;
+        Log (Cpu, "  gone (%s): pid %d %s, dtb %x", Why, mSeenPid[G], mSeenName[G], mSeen[G]);
+      }
+    }
+  }
 }
 
 STATIC
@@ -589,6 +1289,127 @@ GuestUnicode (
   Out[Len] = '\0';
 }
 
+// The kernel's PnP device tree (bring-up): IopRootDeviceNode is not exported, so ntoskrnl's image is scanned for a
+// pointer to a node whose InstancePath (+0x28) is "HTREE\ROOT\0". DEVICE_NODE: Sibling +0, Child +8, Parent +0x10,
+// PDO +0x20, InstancePath +0x28, ServiceName +0x38. Each node is logged with the first run of PNP_DEVNODE_STATE values
+// (0x301..0x31A: State, PreviousState, StateHistory); the ACPI-enumerated nodes also get a raw dump to read the
+// problem code and status from. (InstancePath's offset is taken from the root match: +0x28..+0x38.)
+STATIC UINT64  mDnInst = 0x28;
+
+STATIC
+VOID
+LogDevnode (
+  UINTN   Cpu,
+  UINT64  Node,
+  UINTN   Depth
+  )
+{
+  CHAR8   Path[96];
+  CHAR8   Svc[40];
+  UINT32  W;
+  UINT32  S[4];
+  UINT64  Q[4];
+  UINT64  Off;
+  UINT64  StateOff = 0;
+  UINTN   Index;
+
+  GuestUnicode (Node + mDnInst, Path, sizeof (Path));
+  GuestUnicode (Node + mDnInst + 0x10, Svc, sizeof (Svc));
+  for (Off = 0x40; Off < 0x400; Off += 4) {
+    if (GuestRead32 (Node + Off, &W) && (W >= 0x301) && (W <= 0x31A)) {
+      StateOff = Off;
+      break;
+    }
+  }
+  for (Index = 0; Index < 4; Index++) {
+    S[Index] = 0;
+    if (StateOff != 0) {
+      GuestRead32 (Node + StateOff + Index * 4, &S[Index]);
+    }
+  }
+  Log (Cpu, "  devnode %d %s [%s] at %x: state +%x %x %x %x %x", (UINT64)Depth, Path, Svc, Node, StateOff,
+       (UINT64)S[0], (UINT64)S[1], (UINT64)S[2], (UINT64)S[3]);
+  if (((Path[0] == 'A') && (Path[1] == 'C') && (Path[2] == 'P') && (Path[3] == 'I') && (Path[4] == '\\')) ||
+      ((Path[0] == 'D') && (Path[1] == 'I') && (Path[2] == 'S') && (Path[3] == 'P') && (Path[7] == '\\'))) {
+    for (Off = 0; Off < 0x400; Off += 32) {
+      for (Index = 0; Index < 4; Index++) {
+        Q[Index] = 0;
+        GuestRead64 (Node + Off + Index * 8, &Q[Index]);
+      }
+      Log (Cpu, "    +%x: %x %x %x %x", Off, Q[0], Q[1], Q[2], Q[3]);
+    }
+  }
+}
+
+STATIC
+VOID
+LogDevnodes (
+  UINTN  Cpu
+  )
+{
+  UINT64  Off;
+  UINT64  V;
+  UINT64  Root = 0;
+  UINT64  Node;
+  UINT64  Next;
+  UINT32  Head;
+  UINT64  Inst;
+  CHAR8   Path[16];
+  UINTN   Count = 0;
+  UINTN   Depth = 0;
+
+  if (mNtBase == 0) {
+    return;
+  }
+  for (Off = 0; (Off < 0x810000) && (Root == 0); Off += 8) {
+    if (!GuestRead64 (mNtBase + Off, &V)) {
+      Off = (Off | 0xFFF) - 7;                              // unmapped (discarded INIT etc.): next page
+      continue;
+    }
+    if (((V >> 48) != 0xFFFF) || ((V & 7) != 0)) {
+      continue;
+    }
+    for (Inst = 0x28; (Inst <= 0x38) && (Root == 0); Inst += 8) {   // "HTREE\ROOT\0": 12 characters, 24 bytes
+      if (!GuestRead32 (V + Inst, &Head) || ((Head & 0xFFFF) != 24)) {
+        continue;
+      }
+      GuestUnicode (V + Inst, Path, sizeof (Path));
+      if ((Path[0] == 'H') && (Path[1] == 'T') && (Path[2] == 'R') && (Path[5] == '\\') && (Path[6] == 'R') &&
+          (Path[10] == '\\') && (Path[11] == '0')) {
+        Root   = V;
+        mDnInst = Inst;
+        Log (Cpu, "devnodes: root %x (pointer at nt+%x), InstancePath at +%x", Root, Off, Inst);
+      }
+    }
+  }
+  if (Root == 0) {
+    Log (Cpu, "devnodes: root not found");
+    return;
+  }
+  Node = Root;
+  while ((Node != 0) && (Count++ < 300)) {
+    LogDevnode (Cpu, Node, Depth);
+    if (GuestRead64 (Node + 8, &Next) && (Next != 0)) {    // child first
+      Node = Next;
+      Depth++;
+      continue;
+    }
+    while ((Node != 0) && (Node != Root)) {                 // else the next sibling, climbing up as needed
+      if (GuestRead64 (Node, &Next) && (Next != 0)) {
+        Node = Next;
+        break;
+      }
+      if (!GuestRead64 (Node + 0x10, &Node)) {
+        Node = 0;
+      }
+      Depth--;
+    }
+    if (Node == Root) {
+      break;
+    }
+  }
+}
+
 STATIC
 VOID
 CheckBugCheck (
@@ -608,10 +1429,124 @@ CheckBugCheck (
   }
 
   mBugCheckLogged = 1;
+  mBugCheckTime   = READ_SYSREG (cntpct_el0);
+  for (Count = 0; Count < NCPU; Count++) {
+    UfsFlushRepeat (Count);
+  }
+
+  Log (Cpu, "ufs accesses: %d in all", mUfsTotal);
   Log (Cpu, "BUGCHECK %x (%x, %x, %x, %x)", Data[0], Data[1], Data[2], Data[3], Data[4]);
+  Log (Cpu, "image validation reasons: nt+29b4e8 %x nt+29b4c0 %x", G32 (mNtBase + 0x29B4E8), G32 (mNtBase + 0x29B4C0));
+  {                                                           // parameters 2 and 3 as wide strings (0x5A: names)
+    UINTN   P;
+
+    for (P = 2; P <= 3; P++) {
+      UINT64  Buf = Data[P];
+      CHAR8   Name[100];
+      UINTN   I;
+
+      for (I = 0; I < sizeof (Name) - 1; I++) {
+        UINT32  C = G32 (Buf + I * 2) & 0xFFFF;
+
+        if (C == 0) {
+          break;
+        }
+
+        Name[I] = ((C >= 0x20) && (C < 0x7F)) ? (CHAR8)C : '?';
+      }
+
+      Name[I] = 0;
+      Log (Cpu, "  parameter %d as a wide string: %s", (UINT64)P, Name);
+    }
+  }
+  LogDisplay (Cpu, "bugcheck");
+  if (((UINT32)Data[0] == 0xB4) || ((UINT32)Data[0] == 0x7B)) {            // video init or boot device: who is in the PnP tree, in what state
+    LogDevnodes (Cpu);
+  }
   if ((UINT32)Data[0] == 0x7B) {                            // INACCESSIBLE_BOOT_DEVICE: P1 is the boot device's name
     GuestUnicode (Data[1], Name, sizeof (Name));
     Log (Cpu, "  boot device: \"%s\"", Name);
+  }
+
+  // an exception bugcheck (0x7E/0x8E: P3 the EXCEPTION_RECORD, P4 the CONTEXT; 0x1E: P1 code, P2 address; 0x3B: P4
+  // the CONTEXT): the record, the ARM64 CONTEXT's registers, where the faulting store/load went, and the frame chain
+  if (((UINT32)Data[0] == 0x7E) || ((UINT32)Data[0] == 0x8E) || ((UINT32)Data[0] == 0x3B)) {
+    UINT64  Ctx = Data[4];
+    UINT64  R[34];
+    UINT64  V;
+    UINT64  Pa;
+    UINT32  Reg;
+    UINT32  Frame;
+
+    if ((UINT32)Data[0] != 0x3B) {
+      UINT32  Code = 0;
+      UINT32  Params = 0;
+      UINT64  Info[3] = { 0, 0, 0 };
+
+      GuestRead32 (Data[3], &Code);
+      GuestRead64 (Data[3] + 0x10, &V);
+      GuestRead32 (Data[3] + 0x18, &Params);
+      GuestRead64 (Data[3] + 0x20, &Info[0]);
+      GuestRead64 (Data[3] + 0x28, &Info[1]);
+      GuestRead64 (Data[3] + 0x30, &Info[2]);
+      Log (Cpu, "  exception %x at %x, %d params: %x %x %x", (UINT64)Code, V, (UINT64)Params, Info[0], Info[1], Info[2]);
+    }
+
+    for (Reg = 0; Reg < 34; Reg++) {                        // X0-X28, Fp, Lr, Sp, Pc at CONTEXT + 8
+      R[Reg] = 0;
+      GuestRead64 (Ctx + 8 + Reg * 8, &R[Reg]);
+    }
+
+    {
+      UINT32  Cpsr = 0;
+
+      GuestRead32 (Ctx + 4, &Cpsr);
+      Log (Cpu, "  context: cpsr %x sp %x", (UINT64)Cpsr, R[31]);
+    }
+
+    LogAddr (Cpu, "pc", R[32]);
+    LogAddr (Cpu, "lr", R[30]);
+    for (Reg = 0; Reg < 29; Reg += 4) {
+      Log (Cpu, "  x%d: %x %x %x %x", (UINT64)Reg, R[Reg], R[Reg + 1], R[Reg + 2], (Reg + 3 < 29) ? R[Reg + 3] : R[29]);
+    }
+
+    for (Reg = 0; Reg < 29; Reg++) {                         // registers that hold kernel addresses: their PA
+      if ((R[Reg] >= 0xFFFF800000000000ULL) && GuestPa (R[Reg], &Pa)) {
+        Log (Cpu, "  x%d %x -> pa %x", (UINT64)Reg, R[Reg], Pa);
+      } else if (R[Reg] >= 0xFFFF800000000000ULL) {
+        Log (Cpu, "  x%d %x -> not mapped", (UINT64)Reg, R[Reg]);
+      }
+    }
+
+    if (GuestPa (R[32], &Pa)) {
+      Log (Cpu, "  insn at pc: %x", (UINT64)*(volatile UINT32 *)(UINTN)Pa);
+    }
+
+    // this CPU's EL1 fault state (the last synchronous exception it took), and the stage-1 walk of x12's target
+    {
+      UINT64  SavedPar = READ_SYSREG (par_el1);
+      UINT64  ParW;
+      UINT64  ParR;
+      UINT64  Va = R[12] + 0x10;
+
+      __asm__ volatile ("at s1e1w, %0\n isb" : : "r" (Va) : "memory");
+      ParW = READ_SYSREG (par_el1);
+      __asm__ volatile ("at s1e1r, %0\n isb" : : "r" (Va) : "memory");
+      ParR = READ_SYSREG (par_el1);
+      __asm__ volatile ("msr par_el1, %0\n isb" : : "r" (SavedPar) : "memory");
+      Log (Cpu, "  esr_el1 %x far_el1 %x elr_el1 %x spsr_el1 %x", READ_SYSREG (esr_el1), READ_SYSREG (far_el1),
+           READ_SYSREG (elr_el1), READ_SYSREG (spsr_el1));
+      Log (Cpu, "  sctlr_el1 %x tcr_el1 %x mair_el1 %x", READ_SYSREG (sctlr_el1), READ_SYSREG (tcr_el1),
+           READ_SYSREG (mair_el1));
+      Log (Cpu, "  par for %x: write %x read %x", Va, ParW, ParR);
+    }
+
+    for (Frame = 0, V = R[29]; (Frame < 12) && (V != 0) && GuestRead64 (V + 8, &R[0]); Frame++) {
+      LogAddr (Cpu, "frame", R[0]);
+      if (!GuestRead64 (V, &V)) {
+        break;
+      }
+    }
   }
 
   // the drivers the kernel has (PsLoadedModuleList: KLDR_DATA_TABLE_ENTRY, DllBase +0x30, SizeOfImage +0x40,
@@ -771,9 +1706,118 @@ HandleWfi (
     }
   }
 
-  if (mOsRunning && (Now - Me->LastSample >= CNT_FREQ)) {
+  if (mOsRunning && (Now - Me->LastSample >= 10 * CNT_FREQ)) {
     Me->LastSample = Now;
     Log (Cpu, "wfi #%d at %x (lr %x)", Me->Wfi, F->Elr, F->X[30]);
+  }
+
+  // process snapshots once a second over the first 12 s of OS time: session setup (smss children, csrss, winlogon)
+  // happens there and short-lived processes are gone by the later snapshots
+  // (then every 10 s up to the planned reset, so later short-lived processes get a name too)
+  if (mOsRunning && (Cpu == 0)) {
+    STATIC UINT64  mLastSnap;
+    UINT64         Sec = (Now - mOsStart) / CNT_FREQ;
+
+    if ((Sec >= 1) && (Sec < PLANNED_RESET_S) && (Sec > mLastSnap)) {             // every second: only new and gone processes are logged
+      CHAR8  Why[8];
+
+      mLastSnap = Sec;
+      Why[0] = 'O'; Why[1] = 'S'; Why[2] = '+';
+      Why[3] = (CHAR8)('0' + Sec / 100); Why[4] = (CHAR8)('0' + (Sec / 10) % 10); Why[5] = (CHAR8)('0' + Sec % 10);
+      Why[6] = 0;
+      LogProcesses (Cpu, Why);
+    }
+  }
+
+  // the APC watchdogs (CL0/CL1, S3C2410-style): Windows has no driver for them here, so they are reloaded once a
+  // second while the OS runs, for at most WDT_KICK_BUDGET seconds (after that the failsafe may fire, as before)
+  if (mOsRunning && (Cpu == 0) && mWdtWindows && (Now - mWdtLastKick >= 10 * CNT_FREQ)) {
+    mWdtLastKick = Now;                                     // Windows feeds them: show that WTCNT keeps being reloaded
+    Log (Cpu, "watchdogs (fed by Windows): CL0 WTCNT %x of %x, CL1 WTCNT %x of %x",
+         (UINT64)*(volatile UINT32 *)(UINTN)0x10060008ULL, (UINT64)*(volatile UINT32 *)(UINTN)0x10060004ULL,
+         (UINT64)*(volatile UINT32 *)(UINTN)0x10070008ULL, (UINT64)*(volatile UINT32 *)(UINTN)0x10070004ULL);
+  }
+
+  if (mOsRunning && (Cpu == 0) && !mWdtWindows && (mWdtKicks < WDT_KICK_BUDGET) && (Now - mWdtLastKick >= CNT_FREQ)) {
+    STATIC CONST UINT64  Wdt[2] = { 0x10060000ULL, 0x10070000ULL };
+
+    mWdtLastKick = Now;
+    for (Index = 0; Index < 2; Index++) {
+      if ((*(volatile UINT32 *)(UINTN)Wdt[Index] & 0x21) == 0x21) {          // WTCON: enabled, reset output on
+        *(volatile UINT32 *)(UINTN)(Wdt[Index] + 8) = *(volatile UINT32 *)(UINTN)(Wdt[Index] + 4);   // WTCNT = WTDAT
+      }
+    }
+
+    if ((mWdtKicks == 60) || (mWdtKicks == 150) || (mWdtKicks == 280)) {
+      LogProcesses (Cpu, (mWdtKicks == 60) ? "70 s" : (mWdtKicks == 150) ? "160 s" : "290 s");
+    }
+
+    if ((mWdtKicks == 0) || (mWdtKicks == 10) || (mWdtKicks == 60)) {
+      LogDisplay (Cpu, (mWdtKicks == 0) ? "OS start" : (mWdtKicks == 10) ? "+10 s" : "+60 s");
+      // (the test bars proved the panel shows this memory; no longer painted, so the screen shows only what Windows draws)
+    }
+
+    if (++mWdtKicks == 1) {
+      Log (Cpu, "watchdogs: reloaded every second from now on (for %d s)", (UINT64)WDT_KICK_BUDGET);
+    } else if (mWdtKicks == WDT_KICK_BUDGET) {
+      Log (Cpu, "watchdogs: kick budget used up, the failsafe may fire");
+    }
+  }
+
+  if (mOsRunning && (Cpu == 0) && !mPlannedReset && (Now - mOsStart >= PLANNED_RESET_S * CNT_FREQ)) {
+    STATIC CONST UINT64  WdtR[2] = { 0x10060000ULL, 0x10070000ULL };
+
+    mPlannedReset = TRUE;
+    Log (Cpu, "planned reset after %d s of OS time (still alive, wfi #%d, watchdogs %s)", (UINT64)PLANNED_RESET_S,
+         Me->Wfi, mWdtWindows ? "fed by Windows" : "fed by the monitor");
+    LogProcesses (Cpu, "planned reset");
+    LogSvc (Cpu);
+    {                                                       // which drivers the kernel loaded (PsLoadedModuleList)
+      UINT64  Head = mNtBase + NT_MODULELIST_RVA;
+      UINT64  Entry;
+      UINT64  Base;
+      UINT32  Size;
+      UINTN   Count;
+      CHAR8   Name[100];
+
+      for (Count = 0, Entry = Head; (Count < 250) && GuestRead64 (Entry, &Entry) && (Entry != Head) && (Entry != 0);
+           Count++) {
+        Base = 0;
+        Size = 0;
+        GuestRead64 (Entry + 0x30, &Base);
+        GuestRead32 (Entry + 0x40, &Size);
+        GuestUnicode (Entry + 0x58, Name, sizeof (Name));
+        Log (Cpu, "  loaded %s at %x size %x", Name, Base, (UINT64)Size);
+        // our own drivers keep a diagnostics block in .data ("W64DIAG1" + 7 words): shows how far they got even
+        // when no trace HVC arrived
+        if ((Name[0] == 'W') && (Name[1] == 'o') && (Name[2] == 'a') && (Name[3] == '6') && (Name[4] == '4') &&
+            (Size <= 0x40000)) {
+          UINT64  Off;
+          UINT64  Word;
+          UINT64  D[7];
+          UINTN   Index2;
+
+          for (Off = 0; Off + 64 <= Size; Off += 8) {
+            if (GuestRead64 (Base + Off, &Word) && (Word == 0x3147414944343657ULL)) {
+              for (Index2 = 0; Index2 < 7; Index2++) {
+                D[Index2] = 0;
+                GuestRead64 (Base + Off + 8 + Index2 * 8, &D[Index2]);
+              }
+              Log (Cpu, "    diag +%x: %x %x %x %x %x %x %x", Off, D[0], D[1], D[2], D[3], D[4], D[5], D[6]);
+              break;
+            }
+          }
+        }
+      }
+    }
+    LogDevnodes (Cpu);
+    LogDisplay (Cpu, "planned reset");
+    Log (Cpu, "firing the APC watchdogs now (warm reset keeps this log)");
+    for (Index = 0; Index < 2; Index++) {
+      *(volatile UINT32 *)(UINTN)(WdtR[Index] + 4) = 0x100;   // WTDAT: a reload by Woa64Wdt cannot save it any more
+      *(volatile UINT32 *)(UINTN)(WdtR[Index] + 8) = 0x100;   // WTCNT
+      *(volatile UINT32 *)(UINTN)WdtR[Index] |= 0x21;         // WTCON: enable + reset output
+    }
   }
 
   // the WFI itself: until an IRQ or FIQ is pending (ISR_EL1 at EL2 shows the physical lines) or 1 ms passed
@@ -825,6 +1869,99 @@ MsrName (
   }
 }
 
+// System calls from user mode, per address space: Windows reads ESR_EL1 at every exception entry (trapped by
+// HCR_EL2.TRVM); for an SVC from EL0 (EC 0x15, SPSR_EL1.M = EL0t) the immediate is the syscall number. The last
+// SVC_RING calls of up to SVC_SPACES address spaces (TTBR0 without ASID) are kept and logged at the planned reset.
+#define SVC_SPACES  24
+#define SVC_RING    8
+
+typedef struct {
+  UINT64  Ttbr;
+  UINT64  Count;
+  UINT64  LastT;
+  UINT32  Next;
+  UINT32  Num[SVC_RING];
+  UINT64  Elr[SVC_RING];
+} SVC_SPACE;
+
+STATIC SVC_SPACE  mSvc[SVC_SPACES];
+STATIC UINT64     mSvcTotal;
+
+STATIC
+VOID
+NoteSvc (
+  UINT64  Esr
+  )
+{
+  UINT64     Ttbr;
+  UINT64     Expected;
+  UINT32     I;
+  UINT32     Slot;
+  SVC_SPACE  *S;
+
+  if (((Esr >> 26) & 0x3F) != 0x15) {
+    return;
+  }
+
+  if ((READ_SYSREG (spsr_el1) & 0xF) != 0) {                // from EL1: not a user-mode call
+    return;
+  }
+
+  Ttbr = READ_SYSREG (ttbr0_el1) & 0x0000FFFFFFFFFFFEULL;
+  __atomic_add_fetch (&mSvcTotal, 1, __ATOMIC_RELAXED);
+  for (I = 0; I < SVC_SPACES; I++) {
+    if (mSvc[I].Ttbr == Ttbr) {
+      break;
+    }
+
+    Expected = 0;
+    if ((mSvc[I].Ttbr == 0) && __atomic_compare_exchange_n (&mSvc[I].Ttbr, &Expected, Ttbr, FALSE, __ATOMIC_RELAXED,
+                                                            __ATOMIC_RELAXED)) {
+      break;
+    }
+
+    if (mSvc[I].Ttbr == Ttbr) {
+      break;
+    }
+  }
+
+  if (I == SVC_SPACES) {
+    return;
+  }
+
+  S         = &mSvc[I];
+  Slot      = __atomic_fetch_add (&S->Next, 1, __ATOMIC_RELAXED) % SVC_RING;
+  S->Num[Slot] = (UINT32)(Esr & 0xFFFF);
+  S->Elr[Slot] = READ_SYSREG (elr_el1);
+  S->LastT  = READ_SYSREG (cntpct_el0);
+  S->Count++;
+}
+
+STATIC
+VOID
+LogSvc (
+  UINTN  Cpu
+  )
+{
+  UINT32     I;
+  UINT32     K;
+  UINT32     J;
+  SVC_SPACE  *S;
+
+  Log (Cpu, "syscalls from EL0: %d in all", mSvcTotal);
+  for (I = 0; (I < SVC_SPACES) && (mSvc[I].Ttbr != 0); I++) {
+    S = &mSvc[I];
+    Log (Cpu, "  space ttbr0 %x: %d calls, last at %d ms", S->Ttbr, S->Count,
+         (S->LastT - mEl2Regs.T0) / (CNT_FREQ / 1000));
+    for (K = 0; K < SVC_RING; K++) {
+      J = (S->Next + K) % SVC_RING;                         // oldest first
+      if (S->Elr[J] != 0) {
+        Log (Cpu, "    svc %x from %x", (UINT64)S->Num[J], S->Elr[J]);
+      }
+    }
+  }
+}
+
 STATIC
 VOID
 HandleMsr (
@@ -841,6 +1978,18 @@ HandleMsr (
   UINT64       Value = (Rt == 31) ? 0 : F->X[Rt];
   CONST CHAR8  *Name = MsrName (Key);
   UINT32       Budget = (Cpu == 0) ? TVM_BUDGET_BOOT : TVM_BUDGET;
+
+  if ((Key >> 16) == 2) {                                   // a debug register (trapped by MDCR_EL2.TDE): RAZ/WI
+    if ((Iss & 1) != 0) {
+      if (Rt != 31) {
+        F->X[Rt] = (Key == 0x20022) ? mMdscrShadow[Cpu] : 0;
+      }
+    } else if (Key == 0x20022) {
+      mMdscrShadow[Cpu] = Value;
+    }
+
+    return;
+  }
 
   if ((Iss & 1) != 0) {                                     // a read (TRVM): the real value
     CORE_STAT  *St = &mCoreStat[Cpu];
@@ -868,6 +2017,10 @@ HandleMsr (
     }
 
     St->Reads++;
+    if (Key == 0x30520) {
+      NoteSvc (Value);
+    }
+
     CheckBugCheck (Cpu);
     if ((Name != NULL) && (Key != 0x30200) && (Key != 0x30520) && (Key != 0x30600) && (Key != 0x30510) &&
         (Key != 0x30511) && (St->Traces < TRACE_BUDGET))
@@ -916,6 +2069,901 @@ HandleMsr (
 }
 
 //
+// Stage 2: the UFS host's register pages are left out, so the OS's accesses fault to EL2 (EC 0x24), where they are
+// done for it at the same width and logged. A run of identical accesses (polling) is logged once, with a count.
+//
+STATIC
+BOOLEAN
+UfsTrapped (
+  UINT64  Pa
+  )
+{
+  return ((Pa >= 0x13200000ULL) && (Pa < 0x13210000ULL)) ||       // UFSHCI, vendor HCI, UniPro, ...
+         ((Pa >= 0x13280000ULL) && (Pa < 0x13288000ULL)) ||       // PHY
+         ((Pa >= 0x132A0000ULL) && (Pa < 0x132AB000ULL));         // FMP / crypto
+}
+
+//
+// The UFS host as storufs sees it. The firmware (ZumaUfsDxe, with Samsung's CAL tables) leaves the controller enabled
+// and the link up in HS gear 4, 2 lanes. storufs knows only standard UFSHCI: it would reset the controller and start
+// the link without the Exynos PHY/UniPro steps, which fails (UIC error, PA layer). So the steps that would undo the
+// firmware's work are virtual:
+//  - HCE: a write of 0 only stops the transfer lists (run-stop 0) and clears the interrupt status; reads give the
+//    virtual value
+//  - DME_LINKSTARTUP: completes at once with success (the link is up)
+//  - DME_SET PA_PWRMODE: completes at once with success (power mode change status: local), the link stays as it is
+// Everything else -- DME_GET/SET, the lists, doorbells, the real interrupt -- is the hardware's.
+//
+#define UFSHCI_IS        0x13200020ULL
+#define UFSHCI_HCS       0x13200030ULL
+#define UFSHCI_HCE       0x13200034ULL
+#define UFSHCI_UTRLRSR   0x13200060ULL
+#define UFSHCI_UTMRLRSR  0x13200080ULL
+#define UFSHCI_UICCMD    0x13200090ULL
+#define UFSHCI_ARG1      0x13200094ULL
+#define UFSHCI_ARG2      0x13200098ULL               // UCMDARG2: the result code (bits 7:0); UCMDARG3 (+4) the value
+#define UFSHCI_UTRLBA    0x13200050ULL
+#define UFSHCI_UTRLBAU   0x13200054ULL
+#define UFSHCI_UTRLDBR   0x13200058ULL
+#define UFS_VS_NEXUS     0x13201140ULL               // vendor HCI (0x13201100) + VS_UTRL_NEXUS_TYPE (0x40)
+#define IS_UPMS          (1u << 4)
+#define IS_UCCS          (1u << 10)
+
+STATIC UINT32  mVHce = 1;
+STATIC UINT32  mVIs;                                        // virtual interrupt status bits (UCCS, UPMS)
+STATIC UINT32  mVArg2Valid;
+STATIC UINT32  mVArg2;
+
+//
+// Samsung's UFS host takes a request only if its slot's "nexus type" (vendor HCI 0x40, a bit per slot) says what it
+// carries: 1 a SCSI command, 0 a NOP or a query (Linux: exynos_ufs_specify_nexus_t, before every doorbell). storufs
+// does not know about it, so each doorbell write is preceded by the bits for the slots it rings, from the
+// transaction type of each request's command UPIU (UTRD dword 4/5: the command descriptor base). The OS may have written
+// the descriptors uncached: their lines are cleaned and invalidated here before they are read.
+//
+STATIC UINT32  mNexusLogged;
+STATIC UINT64  mPollLast[5];                                // value + 1 last logged per polled register
+
+STATIC
+UINT32
+UfsReadDma32 (
+  UINT64  Pa
+  )
+{
+  __asm__ volatile ("dc civac, %0\n dsb sy" : : "r" (Pa & ~63ULL) : "memory");
+  return *(volatile UINT32 *)(UINTN)Pa;
+}
+
+//
+// Request tracing: each request is decoded when its doorbell is rung (UPIU, CDB or query, PRDT) and again when the
+// host clears its doorbell bit (OCS, response UPIU, sense, first data bytes)
+//
+#define UFS_DECODE_BUDGET  600
+STATIC UINT32  mUfsDecoded;
+STATIC UINT32  mUfsPending;                                  // slots rung and not yet seen completed
+STATIC UINT64  mUfsSlotUtrd[32];
+
+STATIC
+BOOLEAN
+UfsDramPa (
+  UINT64  Pa
+  )
+{
+  UINT64  Gib = Pa >> 30;
+
+  return ((Gib >= 2) && (Gib < 4)) || ((Gib >= 34) && (Gib < 42));
+}
+
+STATIC
+UINT32
+UfsReadDma8 (
+  UINT64  Pa
+  );
+
+STATIC
+CHAR8 *
+UfsHex (
+  CHAR8   *Buf,
+  UINT64  Pa,
+  UINT32  Count
+  )
+{
+  STATIC CONST CHAR8  Digits[] = "0123456789abcdef";
+  UINT32              Index;
+  UINT32              Byte;
+
+  for (Index = 0; Index < Count; Index++) {
+    Byte = UfsDramPa (Pa + Index) ? UfsReadDma8 (Pa + Index) : 0xEE;
+    Buf[Index * 3]     = Digits[Byte >> 4];
+    Buf[Index * 3 + 1] = Digits[Byte & 15];
+    Buf[Index * 3 + 2] = ' ';
+  }
+
+  Buf[(Count != 0) ? Count * 3 - 1 : 0] = 0;
+  return Buf;
+}
+
+STATIC
+VOID
+UfsShadowComplete (
+  UINTN   Cpu,
+  UINT32  Slot
+  );
+
+STATIC
+VOID
+UfsDecodeRequest (
+  UINTN   Cpu,
+  UINT32  Slot,
+  UINT64  Utrd
+  )
+{
+  CHAR8   Hex[3 * 16 + 1];
+  UINT64  Ucd;
+  UINT32  Dw0;
+  UINT32  Dw7;
+  UINT32  Type;
+  UINT64  Prdt;
+  UINT32  Entries;
+  UINT32  Index;
+  UINT32  MaxDbc = 0;
+  UINT32  Total  = 0;
+
+  mUfsSlotUtrd[Slot] = Utrd;
+  mUfsPending |= 1u << Slot;
+  if (mUfsDecoded >= UFS_DECODE_BUDGET) {
+    return;
+  }
+
+  mUfsDecoded++;
+  Dw0  = UfsReadDma32 (Utrd);
+  Dw7  = UfsReadDma32 (Utrd + 28);
+  Ucd  = ((UINT64)UfsReadDma32 (Utrd + 20) << 32) | (UfsReadDma32 (Utrd + 16) & ~0x7FULL);
+  if (!UfsDramPa (Ucd)) {
+    Log (Cpu, "ufs req slot %d: utrd dw0 %x ucd %x not in DRAM", (UINT64)Slot, (UINT64)Dw0, Ucd);
+    return;
+  }
+
+  Type    = UfsReadDma8 (Ucd) & 0x3F;
+  Entries = Dw7 & 0xFFFF;
+  Prdt    = Ucd + (Dw7 >> 16) * 4;
+  for (Index = 0; Index < Entries && Index < 256; Index++) {
+    UINT32  Dbc = (UfsReadDma32 (Prdt + Index * 16 + 12) & 0x3FFFF) + 1;
+
+    Total += Dbc;
+    if (Dbc > MaxDbc) {
+      MaxDbc = Dbc;
+    }
+  }
+
+  if (Type == 0x01) {
+    Log (Cpu, "ufs req slot %d: SCSI lun %x flags %x exp %x cdb %s | dd %x prdt %d entries, %x bytes, largest %x",
+         (UINT64)Slot, (UINT64)UfsReadDma8 (Ucd + 2), (UINT64)UfsReadDma8 (Ucd + 1),
+         ((UINT64)UfsReadDma8 (Ucd + 12) << 24) | ((UINT64)UfsReadDma8 (Ucd + 13) << 16) |
+         ((UINT64)UfsReadDma8 (Ucd + 14) << 8) | UfsReadDma8 (Ucd + 15),
+         UfsHex (Hex, Ucd + 16, 16), (UINT64)((Dw0 >> 25) & 3), (UINT64)Entries, (UINT64)Total, (UINT64)MaxDbc);
+  } else {
+    UINT32  Dw6 = UfsReadDma32 (Utrd + 24);
+
+    // Linux gives every request a 512-byte response area (ALIGNED_UPIU_SIZE); a query response that does not fit
+    // what storufs reserves ends in OCS 4 on this host. Widen it when the request has no PRDT behind it.
+    if ((Type == 0x16) && (Entries == 0) && ((Dw6 & 0xFFFF) < 0x80) && (((Dw6 >> 16) * 4 + 0x200) <= 0x1000)) {
+      *(volatile UINT32 *)(UINTN)(Utrd + 24) = (Dw6 & 0xFFFF0000) | 0x80;
+      __asm__ volatile ("dc civac, %0\n dsb sy" : : "r" ((Utrd + 24) & ~63ULL) : "memory");
+      Log (Cpu, "ufs req slot %d: response length %x dwords (offset %x) widened to 80", (UINT64)Slot,
+           (UINT64)(Dw6 & 0xFFFF), (UINT64)(Dw6 >> 16));
+    } else {
+      Log (Cpu, "ufs req slot %d: dw6 %x dw7 %x", (UINT64)Slot, (UINT64)Dw6, (UINT64)Dw7);
+    }
+
+    Log (Cpu, "ufs req slot %d: upiu %x: %s | prdt %d", (UINT64)Slot, (UINT64)Type, UfsHex (Hex, Ucd, 16),
+         (UINT64)Entries);
+    Log (Cpu, "ufs req slot %d:   +16: %s", (UINT64)Slot, UfsHex (Hex, Ucd + 16, 16));
+  }
+}
+
+STATIC
+VOID
+UfsDecodeCompletion (
+  UINTN   Cpu,
+  UINT32  Slot
+  )
+{
+  CHAR8   Hex[3 * 16 + 1];
+  UINT64  Utrd = mUfsSlotUtrd[Slot];
+  UINT64  Ucd;
+  UINT64  Rsp;
+  UINT32  Dw6;
+  UINT32  Dw7;
+  UINT64  Data;
+  UINT32  Type;
+
+  mUfsPending &= ~(1u << Slot);
+  UfsShadowComplete (Cpu, Slot);
+  if (mUfsDecoded >= UFS_DECODE_BUDGET) {
+    return;
+  }
+
+  mUfsDecoded++;
+  Ucd = ((UINT64)UfsReadDma32 (Utrd + 20) << 32) | (UfsReadDma32 (Utrd + 16) & ~0x7FULL);
+  Dw6 = UfsReadDma32 (Utrd + 24);
+  Dw7 = UfsReadDma32 (Utrd + 28);
+  Rsp = Ucd + (Dw6 >> 16) * 4;
+  if (!UfsDramPa (Rsp)) {
+    return;
+  }
+
+  Type = UfsReadDma8 (Rsp) & 0x3F;
+  Log (Cpu, "ufs done slot %d: ocs %x rsp %s", (UINT64)Slot, (UINT64)(UfsReadDma32 (Utrd + 8) & 0xFF),
+       UfsHex (Hex, Rsp, 16));
+  if (Type == 0x21) {                                       // RESPONSE: sense data when the status is not GOOD
+    if (UfsReadDma8 (Rsp + 7) != 0) {
+      Log (Cpu, "ufs done slot %d:   sense %s", (UINT64)Slot, UfsHex (Hex, Rsp + 32, 16));
+    }
+
+    if (((Dw7 & 0xFFFF) != 0) && UfsDramPa (Ucd + (Dw7 >> 16) * 4)) {
+      Data = ((UINT64)UfsReadDma32 (Ucd + (Dw7 >> 16) * 4 + 4) << 32) | UfsReadDma32 (Ucd + (Dw7 >> 16) * 4);
+      if (UfsDramPa (Data)) {
+        Log (Cpu, "ufs done slot %d:   data %s", (UINT64)Slot, UfsHex (Hex, Data, 16));
+      }
+    }
+  } else {
+    Log (Cpu, "ufs done slot %d:   +16: %s", (UINT64)Slot, UfsHex (Hex, Rsp + 16, 16));
+  }
+}
+
+STATIC
+UINT32
+UfsReadDma8 (
+  UINT64  Pa
+  )
+{
+  return (UfsReadDma32 (Pa & ~3ULL) >> ((Pa & 3) * 8)) & 0xFF;
+}
+
+//
+// The Exynos host takes PRDT entries of at most 4 KiB that do not cross a 4 KiB boundary (Linux: PRDT_ENTRY_SIZE 12
+// and ALIGN_SG_WITH_PAGE_SIZE); storufs builds entries as large as the buffer's physical runs. A request whose table
+// needs splitting is moved to a command descriptor of the monitor's own (storufs' memory is never written past what
+// it owns): the command UPIU is copied, the table is rebuilt in 4 KiB pieces, and the response area is 512 bytes.
+// When the host completes the request, the response is copied back to storufs' descriptor and its UTRD restored.
+//
+#define SHADOW_CMD        0x000
+#define SHADOW_RSP        0x200
+#define SHADOW_PRDT       0x400
+#define SHADOW_PRDT_MAX   512
+#define SHADOW_SIZE       (SHADOW_PRDT + SHADOW_PRDT_MAX * 16)
+
+typedef struct {
+  UINT64  Utrd;                                               // the slot's UTRD
+  UINT32  Dw[4];                                              // storufs' UTRD dwords 4-7
+  UINT64  Prdt;                                               // storufs' PRDT (bounced requests)
+  UINT32  Entries;
+  UINT32  Bounce;                                             // 0: none, 1: read (copy out at the end), 2: write
+} UFS_SHADOW;
+
+STATIC UINT8       mShadowUcd[32][SHADOW_SIZE] __attribute__ ((aligned (4096)));
+STATIC UFS_SHADOW  mShadow[32];
+STATIC UINT32      mShadowActive;                             // slots running on a shadow descriptor
+STATIC UINT32      mShadowLogged;
+STATIC UINT64      mShadowCount;
+
+STATIC
+VOID
+UfsCleanRange (
+  UINT64  Pa,
+  UINT64  Length
+  )
+{
+  UINT64  Line;
+
+  for (Line = Pa & ~63ULL; Line < Pa + Length; Line += 64) {
+    __asm__ volatile ("dc civac, %0" : : "r" (Line) : "memory");
+  }
+
+  __asm__ volatile ("dsb sy" : : : "memory");
+}
+
+//
+// The host also mishandles PRDT entries that do not start on a 4 KiB boundary or are shorter than 4 KiB (but the
+// last): it moves a whole 4 KiB for them. The memory manager makes exactly such tables when it pages in an image
+// whose sections are 512-byte aligned in the file (a 4 KiB sector read whose first 0x400 bytes go to a dummy page
+// at +0xC00): ntdll's pages arrived 0xC00 bytes late (bugcheck 0x6B, CFG table check). Such a request runs on a
+// page-aligned bounce buffer of the slot's; reads are copied out to storufs' table when the request completes.
+//
+#define BOUNCE_SIZE       0x40000
+STATIC UINT8       mBounce[32][BOUNCE_SIZE] __attribute__ ((aligned (4096)));
+STATIC UINT32      mBounceLogged;
+STATIC UINT64      mBounceCount;
+STATIC UINT32      mBounceBigLogged;
+
+STATIC
+VOID
+UfsBounceCopy (
+  UINT64   Prdt,
+  UINT32   Entries,
+  UINT8    *Bounce,
+  BOOLEAN  ToBounce
+  )
+{
+  UINT32  Index;
+  UINT64  Done = 0;
+
+  for (Index = 0; Index < Entries; Index++) {
+    UINT64  Address = ((UINT64)UfsReadDma32 (Prdt + Index * 16 + 4) << 32) | UfsReadDma32 (Prdt + Index * 16);
+    UINT64  Length  = (UfsReadDma32 (Prdt + Index * 16 + 12) & 0x3FFFF) + 1;
+    UINT64  At;
+
+    if (Done + Length > BOUNCE_SIZE) {
+      return;
+    }
+
+    if (((Address | Length | Done) & 7) == 0) {
+      for (At = 0; At < Length; At += 8) {
+        if (ToBounce) {
+          *(UINT64 *)(Bounce + Done + At) = *(volatile UINT64 *)(UINTN)(Address + At);
+        } else {
+          *(volatile UINT64 *)(UINTN)(Address + At) = *(UINT64 *)(Bounce + Done + At);
+        }
+      }
+    } else {
+      for (At = 0; At < Length; At++) {
+        if (ToBounce) {
+          Bounce[Done + At] = *(volatile UINT8 *)(UINTN)(Address + At);
+        } else {
+          *(volatile UINT8 *)(UINTN)(Address + At) = Bounce[Done + At];
+        }
+      }
+    }
+
+    if (!ToBounce) {
+      UfsCleanRange (Address, Length);
+    }
+
+    Done += Length;
+  }
+}
+
+STATIC
+VOID
+UfsShadowRequest (
+  UINTN   Cpu,
+  UINT64  List,
+  UINT32  Slot
+  )
+{
+  UINT64  Utrd    = List + Slot * 32;
+  UINT32  Dw4     = UfsReadDma32 (Utrd + 16);
+  UINT32  Dw5     = UfsReadDma32 (Utrd + 20);
+  UINT32  Dw6     = UfsReadDma32 (Utrd + 24);
+  UINT32  Dw7     = UfsReadDma32 (Utrd + 28);
+  UINT64  Ucd     = ((UINT64)Dw5 << 32) | (Dw4 & ~0x7FULL);
+  UINT32  Entries = Dw7 & 0xFFFF;
+  UINT64  Prdt    = Ucd + (Dw7 >> 16) * 4;
+  UINT8   *S      = mShadowUcd[Slot];
+  UINT32  *P      = (UINT32 *)(S + SHADOW_PRDT);
+  UINT64  ShadowPa = (UINT64)(UINTN)S;
+  UINT32  Count   = 0;
+  UINT32  Index;
+  BOOLEAN Split   = FALSE;
+  BOOLEAN Odd     = FALSE;
+  UINT64  Total   = 0;
+  UINT32  Bounce  = 0;
+
+  if ((Entries == 0) || ((mShadowActive & (1u << Slot)) != 0)) {
+    return;
+  }
+
+  for (Index = 0; Index < Entries; Index++) {
+    UINT64  Address = ((UINT64)UfsReadDma32 (Prdt + Index * 16 + 4) << 32) | UfsReadDma32 (Prdt + Index * 16);
+    UINT64  Length  = (UfsReadDma32 (Prdt + Index * 16 + 12) & 0x3FFFF) + 1;
+
+    if (((Address & 0xFFF) != 0) || (((Length & 0xFFF) != 0) && (Index != Entries - 1))) {
+      Odd = TRUE;
+    }
+
+    Total += Length;
+  }
+
+  if (Odd) {
+    UINT32  Flags = UfsReadDma8 (Ucd + 1);                    // command UPIU flags: 0x40 read, 0x20 write
+
+    if ((Total > BOUNCE_SIZE) || ((Flags & 0x60) == 0) || ((Flags & 0x60) == 0x60)) {
+      if (mBounceLogged++ < 20) {
+        Log (Cpu, "ufs bounce slot %d: not possible (%x bytes, flags %x), left as it is", (UINT64)Slot, Total,
+             (UINT64)Flags);
+      }
+    } else {
+      UINT64  Off;
+
+      Bounce = ((Flags & 0x40) != 0) ? 1 : 2;
+      if (Bounce == 2) {
+        UfsBounceCopy (Prdt, Entries, mBounce[Slot], TRUE);
+      }
+
+      UfsCleanRange ((UINT64)(UINTN)mBounce[Slot], Total);    // clean + invalidate: no line of it is written back later
+      for (Off = 0; Off < Total; Off += 0x1000) {
+        UINT64  Piece   = ((Total - Off) < 0x1000) ? (Total - Off) : 0x1000;
+        UINT64  Address = (UINT64)(UINTN)mBounce[Slot] + Off;
+
+        P[Count * 4]     = (UINT32)Address;
+        P[Count * 4 + 1] = (UINT32)(Address >> 32);
+        P[Count * 4 + 2] = 0;
+        P[Count * 4 + 3] = (UINT32)(Piece - 1);
+        Count++;
+      }
+
+      mBounceCount++;
+      if ((Total >= 0x1000) ? (mBounceBigLogged++ < 40) : (mBounceLogged++ < 20)) {
+        Log (Cpu, "ufs bounce slot %d: %s %x bytes, %d entries (first %x len %x) -> %d pages", (UINT64)Slot,
+             (Bounce == 1) ? "read" : "write", Total, (UINT64)Entries, (UINT64)UfsReadDma32 (Prdt),
+             (UINT64)(UfsReadDma32 (Prdt + 12) & 0x3FFFF) + 1, (UINT64)Count);
+      }
+
+      Split   = TRUE;
+      Entries = 0;                                            // the table is built: skip the splitting loop
+    }
+  }
+
+  for (Index = 0; Index < Entries; Index++) {
+    UINT64  Address = ((UINT64)UfsReadDma32 (Prdt + Index * 16 + 4) << 32) | UfsReadDma32 (Prdt + Index * 16);
+    UINT64  Left    = (UfsReadDma32 (Prdt + Index * 16 + 12) & 0x3FFFF) + 1;
+
+    while (Left != 0) {
+      UINT64  Piece = 0x1000 - (Address & 0xFFF);
+
+      if (Piece > Left) {
+        Piece = Left;
+      }
+
+      if (Piece != Left) {
+        Split = TRUE;
+      }
+
+      if (Count == SHADOW_PRDT_MAX) {
+        Log (Cpu, "ufs shadow slot %d: more than %d pieces, left as it is", (UINT64)Slot, (UINT64)SHADOW_PRDT_MAX);
+        return;
+      }
+
+      P[Count * 4]     = (UINT32)Address;
+      P[Count * 4 + 1] = (UINT32)(Address >> 32);
+      P[Count * 4 + 2] = 0;
+      P[Count * 4 + 3] = (UINT32)(Piece - 1);
+      Count++;
+      Address += Piece;
+      Left    -= Piece;
+    }
+  }
+
+  if (!Split) {
+    return;
+  }
+
+  // the command UPIU (a SCSI command has no data segment: 32 bytes), an empty response area, the new table
+  for (Index = 0; Index < 32; Index += 4) {
+    *(UINT32 *)(S + SHADOW_CMD + Index) = UfsReadDma32 (Ucd + Index);
+  }
+
+  for (Index = 0; Index < 0x200; Index += 8) {
+    *(UINT64 *)(S + SHADOW_RSP + Index) = 0;
+  }
+
+  UfsCleanRange (ShadowPa, SHADOW_PRDT + Count * 16);
+
+  mShadow[Slot].Utrd  = Utrd;
+  mShadow[Slot].Dw[0] = Dw4;
+  mShadow[Slot].Dw[1] = Dw5;
+  mShadow[Slot].Dw[2] = Dw6;
+  mShadow[Slot].Dw[3] = Dw7;
+  mShadow[Slot].Prdt  = Ucd + (Dw7 >> 16) * 4;
+  mShadow[Slot].Entries = Dw7 & 0xFFFF;
+  mShadow[Slot].Bounce  = Bounce;
+  mShadowActive      |= 1u << Slot;
+  mShadowCount++;
+
+  *(volatile UINT32 *)(UINTN)(Utrd + 16) = (UINT32)ShadowPa | (Dw4 & 0x7F);
+  *(volatile UINT32 *)(UINTN)(Utrd + 20) = (UINT32)(ShadowPa >> 32);
+  *(volatile UINT32 *)(UINTN)(Utrd + 24) = ((SHADOW_RSP / 4) << 16) | (0x200 / 4);
+  *(volatile UINT32 *)(UINTN)(Utrd + 28) = ((SHADOW_PRDT / 4) << 16) | Count;
+  UfsCleanRange (Utrd, 32);
+  if (mShadowLogged++ < 30) {
+    Log (Cpu, "ufs shadow slot %d: %d entries -> %d pieces (descriptor %x -> %x)", (UINT64)Slot, (UINT64)Entries,
+         (UINT64)Count, Ucd, ShadowPa);
+  }
+}
+
+STATIC
+VOID
+UfsShadowComplete (
+  UINTN   Cpu,
+  UINT32  Slot
+  )
+{
+  UFS_SHADOW  *Sh = &mShadow[Slot];
+  UINT8       *S  = mShadowUcd[Slot];
+  UINT64      Ucd;
+  UINT64      Rsp;
+  UINT32      Length;
+  UINT32      Index;
+
+  if ((mShadowActive & (1u << Slot)) == 0) {
+    return;
+  }
+
+  mShadowActive &= ~(1u << Slot);
+  if (Sh->Bounce == 1) {                                      // a bounced read: drop stale lines, copy it out
+    UINT8   *B = mBounce[Slot];
+    UINT64  Off;
+
+    for (Off = 0; Off < BOUNCE_SIZE; Off += 64) {
+      __asm__ volatile ("dc ivac, %0" : : "r" ((UINT64)(UINTN)(B + Off)) : "memory");
+    }
+
+    __asm__ volatile ("dsb sy" : : : "memory");
+    UfsBounceCopy (Sh->Prdt, Sh->Entries, B, FALSE);
+  }
+
+  Sh->Bounce = 0;
+  Ucd    = ((UINT64)Sh->Dw[1] << 32) | (Sh->Dw[0] & ~0x7FULL);
+  Rsp    = Ucd + (Sh->Dw[2] >> 16) * 4;
+  Length = (Sh->Dw[2] & 0xFFFF) * 4;
+  if (Length > 0x200) {
+    Length = 0x200;
+  }
+
+  // the host wrote the response to memory: drop any stale lines before reading it
+  for (Index = 0; Index < 0x200; Index += 64) {
+    __asm__ volatile ("dc ivac, %0" : : "r" ((UINT64)(UINTN)(S + SHADOW_RSP + Index)) : "memory");
+  }
+
+  __asm__ volatile ("dsb sy" : : : "memory");
+  for (Index = 0; Index < Length; Index += 4) {
+    *(volatile UINT32 *)(UINTN)(Rsp + Index) = *(volatile UINT32 *)(S + SHADOW_RSP + Index);
+  }
+
+  UfsCleanRange (Rsp, Length);
+  *(volatile UINT32 *)(UINTN)(Sh->Utrd + 16) = Sh->Dw[0];
+  *(volatile UINT32 *)(UINTN)(Sh->Utrd + 20) = Sh->Dw[1];
+  *(volatile UINT32 *)(UINTN)(Sh->Utrd + 24) = Sh->Dw[2];
+  *(volatile UINT32 *)(UINTN)(Sh->Utrd + 28) = Sh->Dw[3];
+  UfsCleanRange (Sh->Utrd, 32);
+  if (mShadowLogged < 30) {
+    mShadowLogged++;
+    Log (Cpu, "ufs shadow slot %d: done, ocs %x, response %x", (UINT64)Slot, (UINT64)(UfsReadDma32 (Sh->Utrd + 8) & 0xFF),
+         (UINT64)UfsReadDma32 (Rsp));
+  }
+}
+
+STATIC
+VOID
+UfsSetNexus (
+  UINTN   Cpu,
+  UINT32  Slots
+  )
+{
+  volatile UINT32  *Nexus = (volatile UINT32 *)(UINTN)UFS_VS_NEXUS;
+  UINT64           List;
+  UINT64           Ucd;
+  UINT64           Gib;
+  UINT32           Type;
+  UINT32           Bits;
+  UINT32           Slot;
+
+  List = ((UINT64)*(volatile UINT32 *)(UINTN)UFSHCI_UTRLBAU << 32) | *(volatile UINT32 *)(UINTN)UFSHCI_UTRLBA;
+  Bits = *Nexus;
+  for (Slot = 0; Slot < 32; Slot++) {
+    if ((Slots & (1u << Slot)) == 0) {
+      continue;
+    }
+
+    Ucd = 0;
+    Type = 0xFF;
+    Gib = (List + Slot * 32) >> 30;
+    if (((Gib >= 2) && (Gib < 4)) || ((Gib >= 34) && (Gib < 42))) {
+      Ucd = ((UINT64)UfsReadDma32 (List + Slot * 32 + 20) << 32) | (UfsReadDma32 (List + Slot * 32 + 16) & ~0x7FULL);
+      Gib = Ucd >> 30;
+      if (((Gib >= 2) && (Gib < 4)) || ((Gib >= 34) && (Gib < 42))) {
+        Type = UfsReadDma32 (Ucd) & 0x3F;                 // byte 0 of the command UPIU: transaction type
+        if (Type == 0x01) {
+          UfsShadowRequest (Cpu, List, Slot);
+        }
+
+        UfsDecodeRequest (Cpu, Slot, List + Slot * 32);
+      }
+    }
+
+    if (Type == 0x01) {                                     // COMMAND (SCSI)
+      Bits |= 1u << Slot;
+    } else {
+      Bits &= ~(1u << Slot);                                // NOP OUT, QUERY REQUEST, ...
+    }
+
+    if (mNexusLogged < 40) {
+      mNexusLogged++;
+      Log (Cpu, "ufs virt: slot %d upiu type %x (ucd %x): nexus %s", (UINT64)Slot, (UINT64)Type, Ucd,
+           (Type == 0x01) ? "scsi" : "not scsi");
+    }
+  }
+
+  *Nexus = Bits;
+  __asm__ volatile ("dsb sy" : : : "memory");
+}
+
+STATIC
+BOOLEAN
+UfsVirtual (
+  UINTN   Cpu,
+  UINT64  Ipa,
+  UINT32  Write,
+  UINT64  *Value
+  )
+{
+  UINT32  Cmd;
+  UINT32  Attr;
+
+  // past the standard UFSHCI registers (storufs' Qualcomm path: vendor registers, and its PHY at +0x3000; on Exynos
+  // the vendor HCI, UniPro and CPort blocks the firmware set up): writes are dropped, reads give 0 (both logged)
+  if ((Ipa >= 0x13200200ULL) && (Ipa < 0x13210000ULL)) {
+    if (Write) {
+      Log (Cpu, "ufs virt: write %x to Qualcomm-only offset %x dropped", *Value, Ipa - 0x13200000ULL);
+    } else {
+      *Value = 0;
+    }
+
+    return TRUE;
+  }
+
+  switch (Ipa) {
+    case UFSHCI_HCE:
+      if (!Write) {
+        *Value = mVHce;
+        return TRUE;
+      }
+
+      mVHce = (UINT32)*Value & 1;
+      if (mVHce == 0) {
+        *(volatile UINT32 *)(UINTN)UFSHCI_UTRLRSR  = 0;
+        *(volatile UINT32 *)(UINTN)UFSHCI_UTMRLRSR = 0;
+        *(volatile UINT32 *)(UINTN)UFSHCI_IS       = 0xFFFFFFFF;
+        mVIs        = 0;
+        mVArg2Valid = 0;
+        mUfsPending = 0;
+        mShadowActive = 0;
+      }
+
+      Log (Cpu, "ufs virt: HCE <- %x (%s)", (UINT64)mVHce, mVHce ? "enable: the link stays up" : "reset: lists stopped");
+      return TRUE;
+
+    case UFSHCI_IS:
+      if (!Write) {
+        *Value = *(volatile UINT32 *)(UINTN)UFSHCI_IS | mVIs;
+        return TRUE;
+      }
+
+      mVIs &= ~(UINT32)*Value;
+      return FALSE;                                         // the write-1-to-clear goes to the hardware too
+
+    case UFSHCI_UTRLDBR:
+      if (Write) {
+        UfsSetNexus (Cpu, (UINT32)*Value);
+      }
+
+      return FALSE;
+
+    case UFSHCI_ARG2:
+      if (!Write && mVArg2Valid) {
+        *Value = mVArg2;
+        return TRUE;
+      }
+
+      return FALSE;
+
+    case UFSHCI_UICCMD:
+      if (!Write) {
+        return FALSE;
+      }
+
+      Cmd  = (UINT32)*Value & 0xFF;
+      Attr = (*(volatile UINT32 *)(UINTN)UFSHCI_ARG1 >> 16) & 0xFFFF;
+      if (Cmd == 0x16) {                                    // DME_LINKSTARTUP
+        mVIs       |= IS_UCCS;
+        mVArg2      = 0;
+        mVArg2Valid = 1;
+        Log (Cpu, "ufs virt: DME_LINKSTARTUP done (the firmware's link: HCS %x)", (UINT64)*(volatile UINT32 *)(UINTN)UFSHCI_HCS);
+        return TRUE;
+      }
+
+      if ((Cmd == 0x02) && (Attr == 0x1571)) {              // DME_SET PA_PWRMODE
+        mVIs       |= IS_UCCS | IS_UPMS;
+        mVArg2      = 0;
+        mVArg2Valid = 1;
+        Log (Cpu, "ufs virt: DME_SET PA_PWRMODE %x done (the link stays in the firmware's mode)",
+             (UINT64)*(volatile UINT32 *)(UINTN)(UFSHCI_ARG1 + 8));
+        return TRUE;
+      }
+
+      mVArg2Valid = 0;
+      return FALSE;
+
+    default:
+      return FALSE;
+  }
+}
+
+STATIC
+VOID
+UfsFlushRepeat (
+  UINTN  Cpu
+  )
+{
+  UFS_LAST  *L = &mUfsLast[Cpu];
+
+  if (L->Repeat != 0) {
+    Log (Cpu, "ufs   ... same %c %x = %x repeated %d times", (UINT64)(L->Write ? 'W' : 'R'), L->Ipa, L->Value,
+         (UINT64)L->Repeat);
+    L->Repeat = 0;
+  }
+}
+
+STATIC
+VOID
+HandleDataAbort (
+  EL2_FRAME  *F,
+  UINTN      Cpu,
+  UINT64     Esr
+  )
+{
+  UINT64    Ipa   = ((READ_SYSREG (hpfar_el2) >> 4) << 12) | (READ_SYSREG (far_el2) & 0xFFF);
+  UINT32    Iss   = (UINT32)(Esr & 0x1FFFFFF);
+  UINT32    Size  = 1u << ((Iss >> 22) & 3);
+  UINT32    Rt    = (Iss >> 16) & 0x1F;
+  UINT32    Write = (Iss >> 6) & 1;
+  UINT64    Value = 0;
+  UFS_LAST  *L    = &mUfsLast[Cpu];
+  UINT32    Insn  = 0;
+  UINT64    Pa;
+
+  if (((Iss & (1u << 24)) == 0) || !UfsTrapped (Ipa)) {
+    // no syndrome (pair, writeback, ...) or not a UFS page: cannot be emulated -- log and skip the instruction
+    if (GuestPa (F->Elr, &Pa)) {
+      Insn = *(volatile UINT32 *)(UINTN)Pa;
+    }
+
+    if (mCoreSlot[Cpu].Other++ < OTHER_BUDGET) {
+      Log (Cpu, "stage-2 abort not emulated: ESR %x IPA %x pc %x insn %x: skipped", Esr, Ipa, F->Elr, (UINT64)Insn);
+    }
+
+    F->Elr += 4;
+    return;
+  }
+
+  if (Write) {
+    Value = (Rt == 31) ? 0 : F->X[Rt];
+    if (Size < 8) {
+      Value &= (1ULL << (Size * 8)) - 1;
+    }
+
+    if ((Size != 4) || !UfsVirtual (Cpu, Ipa, Write, &Value)) {
+      switch (Size) {
+        case 1: *(volatile UINT8 *)(UINTN)Ipa = (UINT8)Value; break;
+        case 2: *(volatile UINT16 *)(UINTN)Ipa = (UINT16)Value; break;
+        case 4: *(volatile UINT32 *)(UINTN)Ipa = (UINT32)Value; break;
+        default: *(volatile UINT64 *)(UINTN)Ipa = Value; break;
+      }
+
+      __asm__ volatile ("dsb sy" : : : "memory");
+    }
+  } else if ((Size != 4) || !UfsVirtual (Cpu, Ipa, Write, &Value)) {
+    switch (Size) {
+      case 1: Value = *(volatile UINT8 *)(UINTN)Ipa; break;
+      case 2: Value = *(volatile UINT16 *)(UINTN)Ipa; break;
+      case 4: Value = *(volatile UINT32 *)(UINTN)Ipa; break;
+      default: Value = *(volatile UINT64 *)(UINTN)Ipa; break;
+    }
+  }
+
+  if (!Write) {
+    if ((Ipa == 0x13200058ULL) && ((mUfsPending & ~(UINT32)Value) != 0)) {
+      UINT32  Done = mUfsPending & ~(UINT32)Value;
+      UINT32  Slot;
+
+      for (Slot = 0; Slot < 32; Slot++) {
+        if (Done & (1u << Slot)) {
+          UfsDecodeCompletion (Cpu, Slot);
+        }
+      }
+    }
+
+    if (Rt != 31) {
+      UINT64  Out = Value;
+
+      if (((Iss >> 21) & 1) && (Size < 8) && ((Value >> (Size * 8 - 1)) & 1)) {   // SSE: sign-extend
+        Out |= ~((1ULL << (Size * 8)) - 1);
+      }
+
+      if (((Iss >> 15) & 1) == 0) {                        // SF clear: a W register
+        Out &= 0xFFFFFFFFULL;
+      }
+
+      F->X[Rt] = Out;
+    }
+  }
+
+  F->Elr += 4;
+  mUfsTotal++;
+  if ((L->Ipa == Ipa) && (L->Write == Write) && (L->Value == Value) && (L->Pc == F->Elr - 4)) {
+    L->Repeat++;
+    return;
+  }
+
+  // storufs' poll loop (IS, IE, UTRLDBR, UTMRLDBR, and IS clears): logged only when the value changes
+  {
+    UINT32  Poll = 0xFF;
+
+    switch (Ipa) {
+      case 0x13200020ULL: Poll = Write ? 4 : 0; break;
+      case 0x13200024ULL: Poll = Write ? 0xFF : 1; break;
+      case 0x13200058ULL: Poll = Write ? 0xFF : 2; break;
+      case 0x13200078ULL: Poll = Write ? 0xFF : 3; break;
+      default: break;
+    }
+
+    if (Poll != 0xFF) {
+      if (mPollLast[Poll] == Value + 1) {
+        return;
+      }
+
+      mPollLast[Poll] = Value + 1;
+    }
+  }
+
+  if (mUfsLogged < UFS_LOG_BUDGET) {
+    UfsFlushRepeat (Cpu);
+    mUfsLogged++;
+    Log (Cpu, "ufs %c%d %x = %x pc %x va %x", (UINT64)(Write ? 'W' : 'R'), (UINT64)(Size * 8), Ipa, Value, F->Elr - 4,
+         READ_SYSREG (far_el2));
+    if (mUfsLogged == UFS_LOG_BUDGET) {
+      Log (Cpu, "ufs log budget used up: only counted from now on");
+    }
+  }
+
+  L->Ipa    = Ipa;
+  L->Write  = Write;
+  L->Value  = Value;
+  L->Pc     = F->Elr - 4;
+  L->Repeat = 0;
+}
+
+//
+// The boot CPU's HVC after ExitBootServices: stage 2 on here, and in mEl2Regs for every CPU that starts later
+//
+STATIC
+VOID
+Stage2On (
+  UINTN  Cpu
+  )
+{
+  UINTN  Index;
+
+  WRITE_SYSREG (vtcr_el2, mEl2Regs.Vtcr);
+  WRITE_SYSREG (vttbr_el2, mEl2Regs.Vttbr);
+  __asm__ volatile ("isb\n tlbi vmalls12e1is\n dsb ish\n isb" : : : "memory");
+  for (Index = 0; Index < 512; Index += 8) {
+    CleanLine ((UINT64)(UINTN)&mS2L1[Index]);
+    CleanLine ((UINT64)(UINTN)&mS2L2[Index]);
+    CleanLine ((UINT64)(UINTN)&mS2L3[Index]);
+  }
+
+  mEl2Regs.Hcr |= HCR_VM;
+  CleanLine ((UINT64)(UINTN)&mEl2Regs);
+  CleanLine ((UINT64)(UINTN)&mEl2Regs + 64);
+  __asm__ volatile ("dsb sy" : : : "memory");
+  WRITE_SYSREG (hcr_el2, READ_SYSREG (hcr_el2) | HCR_VM);
+  __asm__ volatile ("isb" : : : "memory");
+  Log (Cpu, "stage 2 on: UFS host registers trapped (VTCR %x, VTTBR %x)", mEl2Regs.Vtcr, mEl2Regs.Vttbr);
+}
+
+//
 // Entered from El2Monitor.S
 //
 VOID
@@ -929,6 +2977,7 @@ Woa64El2Sync (
   CORE_SLOT  *Me = &mCoreSlot[Cpu];
 
   Me->LastElr = F->Elr;
+  BpArm (Cpu);                                              // every CPU, at its first trap after ntoskrnl is found
   switch (Ec) {
     case 0x17:                                              // SMC (AArch64): ELR is the SMC itself
     case 0x13:
@@ -940,6 +2989,29 @@ Woa64El2Sync (
     case 0x12:
       if ((Esr & 0xFFFF) == HVC_HELLO) {
         Log (Cpu, "monitor live: Windows runs at EL1, traps reach EL2 (from %x)", F->Elr - 4);
+        LogDisplay (Cpu, "ReadyToBoot");                   // EL2 tables map all MMIO; the firmware's do not
+        F->X[0] = 0;
+      } else if ((Esr & 0xFFFF) == HVC_STAGE2) {
+        Stage2On (Cpu);
+        F->X[0] = 0;
+      } else if ((Esr & 0xFFFF) == HVC_WDT_HANDOFF) {
+        mWdtWindows = TRUE;
+        Log (Cpu, "watchdogs: Woa64Wdt.sys feeds them now (armed %x, from %x); the monitor stops its kicks",
+             F->X[0], F->Elr - 4);
+        F->X[0] = 0;
+      } else if ((Esr & 0xFFFF) == HVC_TRACE) {
+        STATIC UINT32  mTraceHvcs;
+        CHAR8          Tag[5];
+
+        if (mTraceHvcs++ < TRACE_HVC_BUDGET) {
+          Tag[0] = (CHAR8)F->X[0];
+          Tag[1] = (CHAR8)(F->X[0] >> 8);
+          Tag[2] = (CHAR8)(F->X[0] >> 16);
+          Tag[3] = (CHAR8)(F->X[0] >> 24);
+          Tag[4] = 0;
+          Log (Cpu, "trace %s: %x %x (from %x)", Tag, F->X[1], F->X[2], F->Elr - 4);
+        }
+
         F->X[0] = 0;
       } else {
         if (Me->Other < OTHER_BUDGET) {
@@ -952,7 +3024,90 @@ Woa64El2Sync (
 
       break;
 
+    case 0x30:                                              // breakpoint from EL1: RtlpExecuteHandlerForException entered
+      if (F->Elr == mBp1Va) {                               // KeBugCheckEx entered: who calls it
+        UINT64  Sp = READ_SYSREG (sp_el0);                  // Windows' kernel runs on SP_EL0 (EL1t)
+        UINT64  Fp = F->X[29];
+        UINTN   I;
+
+        if (mLcfgLogged < 2) {
+          mLcfgLogged++;
+          Log (Cpu, "KeBugCheckEx (%x, %x, %x, %x, %x) called from %x (nt+%x), sp %x fp %x", F->X[0], F->X[1], F->X[2],
+               F->X[3], F->X[4], F->X[30], F->X[30] - mNtBase, Sp, Fp);
+          for (I = 0; (I < 12) && (Fp != 0) && ((Fp & 7) == 0); I++) {   // frame records: [fp] = caller fp, [fp+8] = lr
+            UINT64  Lr = G64 (Fp + 8);
+
+            Log (Cpu, "  frame %d: lr %x (nt+%x)", (UINT64)I, Lr, Lr - mNtBase);
+            Fp = G64 (Fp);
+          }
+        }
+      } else {
+        UINT64  Rec  = F->X[0];
+        UINT64  Dc   = F->X[3];                             // DISPATCHER_CONTEXT
+        UINT32  Code = G32 (Rec);
+
+        UINT64  Ea   = G64 (Rec + 0x10) - mNtBase;
+
+        if ((Code != 0xC00000D8) && (mExcLogged < EXC_LOG_BUDGET) &&    // STATUS_CANT_WAIT: the cache manager's, routine
+            !((Ea >= 0x75B000) && (Ea < 0x75E000))) {               // boot-time probe self-test (fefffffffffffffc)
+          UINT64  Ctx  = F->X[2];
+          UINT64  Addr = G64 (Rec + 0x10);
+          UINT64  Pc   = G64 (Ctx + 0x108);
+          UINT64  Lr   = G64 (Ctx + 0xF8);
+          UINT64  Cpc  = G64 (Dc);
+          UINT64  Hnd  = G64 (Dc + 0x30);
+
+          mExcLogged++;
+          Log (Cpu, "exception %x flags %x at %x (nt+%x) params %d: %x %x", Code,
+               G32 (Rec + 4), Addr, Addr - mNtBase, G32 (Rec + 0x18),
+               G64 (Rec + 0x20), G64 (Rec + 0x28));
+          Log (Cpu, "  context pc %x (nt+%x) lr %x (nt+%x) sp %x x0 %x x1 %x; frame pc %x (nt+%x) handler %x (nt+%x)",
+               Pc, Pc - mNtBase, Lr, Lr - mNtBase, G64 (Ctx + 0x100),
+               G64 (Ctx + 8), G64 (Ctx + 0x10), Cpc, Cpc - mNtBase, Hnd, Hnd - mNtBase);
+        }
+      }
+
+      __asm__ volatile ("msr dbgbcr0_el1, xzr\n msr dbgbcr1_el1, xzr" : : : "memory");     // step over it, then re-arm (EC 0x32)
+      {
+        UINT64  Mdscr;
+
+        __asm__ volatile ("mrs %0, mdscr_el1" : "=r" (Mdscr));
+        __asm__ volatile ("msr mdscr_el1, %0\n isb" : : "r" (Mdscr | 1) : "memory");     // SS
+      }
+      F->Spsr |= (1ULL << 21);                              // PSTATE.SS: one instruction, then a step exception
+      break;
+
+    case 0x3C:                                              // BRK (routed here by MDCR_EL2.TDE): the guest's own, reflect it
+      {
+        UINT64  Vbar = READ_SYSREG (vbar_el1);
+        UINT64  M    = F->Spsr & 0xF;
+        UINT64  Off  = (M == 0) ? 0x400 : ((M == 4) ? 0x000 : 0x200);  // EL0; EL1t (Windows' kernel: SP_EL0); EL1h
+
+        WRITE_SYSREG (elr_el1, F->Elr);
+        WRITE_SYSREG (spsr_el1, F->Spsr);
+        WRITE_SYSREG (esr_el1, Esr);
+        F->Elr  = Vbar + Off;
+        F->Spsr = 0x3C5;                                    // EL1h, DAIF masked
+      }
+      break;
+
+    case 0x32:                                              // software step from EL1: the breakpointed instruction ran
+      {
+        UINT64  Mdscr;
+
+        __asm__ volatile ("mrs %0, mdscr_el1" : "=r" (Mdscr));
+        __asm__ volatile ("msr mdscr_el1, %0" : : "r" (Mdscr & ~1ULL));
+      }
+      F->Spsr &= ~(1ULL << 21);
+      if (mExcLogged < EXC_LOG_BUDGET) {
+        __asm__ volatile ("msr dbgbcr0_el1, %0\n msr dbgbcr1_el1, %0\n isb" : : "r" (BCR_ON) : "memory");
+      } else {
+        BpDisarm (Cpu);
+      }
+      break;
+
     case 0x01:                                              // WFI
+      BpArm (Cpu);
       HandleWfi (F, Cpu);
       F->Elr += 4;
       break;
@@ -960,6 +3115,10 @@ Woa64El2Sync (
     case 0x18:                                              // MSR to a trapped register
       HandleMsr (F, Cpu, Esr);
       F->Elr += 4;
+      break;
+
+    case 0x24:                                              // data abort from EL1: a stage-2 fault (UFS registers)
+      HandleDataAbort (F, Cpu, Esr);
       break;
 
     default:
@@ -1042,6 +3201,23 @@ BuildEl2State (
     }
   }
 
+  // stage 2 (on after ExitBootServices): identity, normal write-back everywhere -- the OS's own stage 1 attributes
+  // win, as the stricter ones -- except the UFS host's register pages, which are left out (level 3 for their 2 MiB
+  // block, level 2 for its GiB). S2AP RW, inner shareable, AF.
+  Block = (0xFULL << 2) | (3ULL << 6) | (3ULL << 8) | (1ULL << 10);
+  for (Index = 0; Index < 512; Index++) {
+    UINT64  Pa3 = UFS_BLOCK + ((UINT64)Index << 12);
+
+    mS2L1[Index] = ((UINT64)Index << 30) | Block | 1;
+    mS2L2[Index] = ((UINT64)Index << 21) | Block | 1;
+    mS2L3[Index] = UfsTrapped (Pa3) ? 0 : (Pa3 | Block | 3);
+  }
+
+  mS2L1[UFS_BLOCK >> 30]           = (UINT64)(UINTN)mS2L2 | 3;
+  mS2L2[(UFS_BLOCK >> 21) & 0x1FF] = (UINT64)(UINTN)mS2L3 | 3;
+  mEl2Regs.Vtcr  = 0x80023559ULL;                           // T0SZ 25, SL0 level 1, WBWA, inner shareable, 4K, PS 40-bit
+  mEl2Regs.Vttbr = (UINT64)(UINTN)mS2L1;                   // VMID 0
+
   mEl2Regs.Hcr        = HCR_RW | HCR_TSC | HCR_TWI | HCR_TVM | HCR_APK | HCR_API;
   mEl2Regs.Sctlr      = 0x30C5183DULL;                      // RES1 | M | C | SA | I
   mEl2Regs.Tcr        = 0x80823519ULL;                      // T0SZ 25, WBWA, inner shareable, 4K, PS 40-bit
@@ -1050,6 +3226,336 @@ BuildEl2State (
   mEl2Regs.Vbar       = (UINT64)(UINTN)Woa64El2Vectors;
   mEl2Regs.Trampoline = (UINT64)(UINTN)Woa64El2Trampoline;
 }
+
+//
+// Who blanks the firmware logo between ReadyToBoot and ExitBootServices? Every GOP (QueryMode/SetMode/Blt) and ConOut
+// (Reset/ClearScreen/SetMode/OutputString) call after ReadyToBoot is logged with its caller and how many sampled
+// framebuffer pixels are not black after it; ExitBootServices logs the count on entry too. Direct framebuffer writes
+// by a boot application show as a count change between two calls.
+//
+#define GOP_LOG_MAX   160
+#define GOP_MAX       4
+
+STATIC UINT32                                   mGopLogs;
+STATIC UINT32                                   mGopBlts;
+STATIC UINTN                                    mGopCount;
+STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL             *mGop[GOP_MAX];
+STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL_QUERY_MODE  mOrigQueryMode[GOP_MAX];
+STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL_SET_MODE    mOrigGopSetMode[GOP_MAX];
+STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL_BLT         mOrigBlt[GOP_MAX];
+STATIC EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL          *mConOut;
+STATIC EFI_TEXT_RESET                           mOrigConReset;
+STATIC EFI_TEXT_CLEAR_SCREEN                    mOrigClear;
+STATIC EFI_TEXT_SET_MODE                        mOrigTextSetMode;
+STATIC EFI_TEXT_STRING                          mOrigOutputString;
+
+STATIC
+UINT64
+FbLit (
+  VOID
+  )
+{
+  volatile UINT32  *Fb = (volatile UINT32 *)(UINTN)FB_BASE;
+  UINT64           N   = 0;
+  UINTN            X;
+  UINTN            Y;
+
+  for (Y = 0; Y < FB_HEIGHT; Y += 32) {                     // 75 x 68 samples; the firmware maps the FB uncached
+    for (X = 0; X < FB_WIDTH; X += 16) {
+      N += ((Fb[Y * FB_WIDTH + X] & 0xFFFFFF) != 0);
+    }
+  }
+
+  return N;
+}
+
+// a coarse picture of the framebuffer in the log: 60 rows x 54 columns, each cell 20 x 40 pixels sampled every
+// 4 x 8 pixels (25 samples): ' ' none lit, '.' some, 'o' half, '#' most; plus each row's brightest colour
+STATIC
+VOID
+FbPicture (
+  UINTN        Cpu,
+  CONST CHAR8  *When
+  )
+{
+  volatile UINT32  *Fb = (volatile UINT32 *)(UINTN)FB_BASE;
+  CHAR8            Row[64];
+  UINTN            R;
+  UINTN            C;
+  UINTN            X;
+  UINTN            Y;
+
+  Log (Cpu, "fb picture (%s):", When);
+  for (R = 0; R < 60; R++) {
+    UINT32  Max = 0;
+
+    for (C = 0; C < 54; C++) {
+      UINTN  Lit = 0;
+
+      for (Y = R * 40; Y < R * 40 + 40; Y += 8) {
+        for (X = C * 20; X < C * 20 + 20; X += 4) {
+          UINT32  P = Fb[Y * FB_WIDTH + X] & 0xFFFFFF;
+
+          if (P != 0) {
+            Lit++;
+            if (P > Max) {
+              Max = P;
+            }
+          }
+        }
+      }
+
+      Row[C] = (Lit == 0) ? ' ' : (Lit < 8) ? '.' : (Lit < 17) ? 'o' : '#';
+    }
+
+    Row[54] = 0;
+    Log (Cpu, "  |%s| %x", Row, (UINT64)Max);
+  }
+}
+
+STATIC
+UINTN
+GopIndex (
+  EFI_GRAPHICS_OUTPUT_PROTOCOL  *This
+  )
+{
+  UINTN  I;
+
+  for (I = 0; I < mGopCount; I++) {
+    if (mGop[I] == This) {
+      return I;
+    }
+  }
+
+  return 0;
+}
+
+STATIC
+BOOLEAN
+GopLogOk (
+  VOID
+  )
+{
+  return (++mGopLogs <= GOP_LOG_MAX);
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+LogQueryMode (
+  IN  EFI_GRAPHICS_OUTPUT_PROTOCOL          *This,
+  IN  UINT32                                ModeNumber,
+  OUT UINTN                                 *SizeOfInfo,
+  OUT EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  **Info
+  )
+{
+  UINT64      Caller = (UINT64)(UINTN)RETURN_ADDRESS (0);
+  UINTN       I      = GopIndex (This);
+  EFI_STATUS  Status = mOrigQueryMode[I] (This, ModeNumber, SizeOfInfo, Info);
+
+  if (GopLogOk ()) {
+    Log (ThisCpu (), "gop%d QueryMode(%d) = %x from %x", (UINT64)I, (UINT64)ModeNumber, (UINT64)Status, Caller);
+  }
+
+  return Status;
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+LogGopSetMode (
+  IN  EFI_GRAPHICS_OUTPUT_PROTOCOL  *This,
+  IN  UINT32                        ModeNumber
+  )
+{
+  UINT64      Caller = (UINT64)(UINTN)RETURN_ADDRESS (0);
+  UINTN       I      = GopIndex (This);
+  UINT64      Before = FbLit ();
+  EFI_STATUS  Status = mOrigGopSetMode[I] (This, ModeNumber);
+
+  if (GopLogOk ()) {
+    Log (ThisCpu (), "gop%d SetMode(%d) = %x from %x; lit %d -> %d", (UINT64)I, (UINT64)ModeNumber, (UINT64)Status,
+         Caller, Before, FbLit ());
+  }
+
+  return Status;
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+LogBlt (
+  IN  EFI_GRAPHICS_OUTPUT_PROTOCOL       *This,
+  IN  EFI_GRAPHICS_OUTPUT_BLT_PIXEL      *BltBuffer  OPTIONAL,
+  IN  EFI_GRAPHICS_OUTPUT_BLT_OPERATION  BltOperation,
+  IN  UINTN                              SourceX,
+  IN  UINTN                              SourceY,
+  IN  UINTN                              DestinationX,
+  IN  UINTN                              DestinationY,
+  IN  UINTN                              Width,
+  IN  UINTN                              Height,
+  IN  UINTN                              Delta  OPTIONAL
+  )
+{
+  UINT64      Caller = (UINT64)(UINTN)RETURN_ADDRESS (0);
+  UINTN       I      = GopIndex (This);
+  UINT64      Before = FbLit ();
+  UINT32      Fill   = ((BltOperation == EfiBltVideoFill) && (BltBuffer != NULL)) ? *(UINT32 *)BltBuffer : 0;
+  EFI_STATUS  Status = mOrigBlt[I] (This, BltBuffer, BltOperation, SourceX, SourceY, DestinationX, DestinationY, Width,
+                                    Height, Delta);
+
+  mGopBlts++;
+  if (GopLogOk ()) {
+    Log (ThisCpu (), "gop%d Blt #%d op %d (fill %x) src %d,%d dst %d,%d %dx%d = %x from %x; lit %d -> %d", (UINT64)I,
+         (UINT64)mGopBlts, (UINT64)BltOperation, (UINT64)Fill, (UINT64)SourceX, (UINT64)SourceY, (UINT64)DestinationX,
+         (UINT64)DestinationY, (UINT64)Width, (UINT64)Height, (UINT64)Status, Caller, Before, FbLit ());
+  }
+
+  return Status;
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+LogConReset (
+  IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *This,
+  IN BOOLEAN                          ExtendedVerification
+  )
+{
+  UINT64      Caller = (UINT64)(UINTN)RETURN_ADDRESS (0);
+  UINT64      Before = FbLit ();
+  EFI_STATUS  Status = mOrigConReset (This, ExtendedVerification);
+
+  if (GopLogOk ()) {
+    Log (ThisCpu (), "conout Reset(%d) = %x from %x; lit %d -> %d", (UINT64)ExtendedVerification, (UINT64)Status, Caller,
+         Before, FbLit ());
+  }
+
+  return Status;
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+LogClear (
+  IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *This
+  )
+{
+  UINT64      Caller = (UINT64)(UINTN)RETURN_ADDRESS (0);
+  UINT64      Before = FbLit ();
+  EFI_STATUS  Status = mOrigClear (This);
+
+  if (GopLogOk ()) {
+    Log (ThisCpu (), "conout ClearScreen = %x from %x; lit %d -> %d", (UINT64)Status, Caller, Before, FbLit ());
+  }
+
+  return Status;
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+LogTextSetMode (
+  IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *This,
+  IN UINTN                            ModeNumber
+  )
+{
+  UINT64      Caller = (UINT64)(UINTN)RETURN_ADDRESS (0);
+  UINT64      Before = FbLit ();
+  EFI_STATUS  Status = mOrigTextSetMode (This, ModeNumber);
+
+  if (GopLogOk ()) {
+    Log (ThisCpu (), "conout SetMode(%d) = %x from %x; lit %d -> %d", (UINT64)ModeNumber, (UINT64)Status, Caller, Before,
+         FbLit ());
+  }
+
+  return Status;
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+LogOutputString (
+  IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *This,
+  IN CHAR16                           *String
+  )
+{
+  UINT64      Caller = (UINT64)(UINTN)RETURN_ADDRESS (0);
+  UINT64      Before = FbLit ();
+  EFI_STATUS  Status = mOrigOutputString (This, String);
+  CHAR8       Text[48];
+  UINTN       K;
+
+  for (K = 0; (K < sizeof (Text) - 1) && (String != NULL) && (String[K] != 0); K++) {
+    Text[K] = ((String[K] >= 0x20) && (String[K] < 0x7F)) ? (CHAR8)String[K] : '.';
+  }
+
+  Text[K] = 0;
+  if (GopLogOk ()) {
+    Log (ThisCpu (), "conout OutputString \"%s\" = %x from %x; lit %d -> %d", Text, (UINT64)Status, Caller, Before,
+         FbLit ());
+  }
+
+  return Status;
+}
+
+STATIC
+VOID
+HookGraphics (
+  UINTN  Cpu
+  )
+{
+  EFI_HANDLE  *Handles = NULL;
+  UINTN       Count    = 0;
+  UINTN       I;
+
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiGraphicsOutputProtocolGuid, NULL, &Count, &Handles))) {
+    for (I = 0; (I < Count) && (mGopCount < GOP_MAX); I++) {
+      EFI_GRAPHICS_OUTPUT_PROTOCOL  *Gop;
+
+      if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiGraphicsOutputProtocolGuid, (VOID **)&Gop))) {
+        continue;
+      }
+
+      mGop[mGopCount]            = Gop;
+      mOrigQueryMode[mGopCount]  = Gop->QueryMode;
+      mOrigGopSetMode[mGopCount] = Gop->SetMode;
+      mOrigBlt[mGopCount]        = Gop->Blt;
+      Gop->QueryMode             = LogQueryMode;
+      Gop->SetMode               = LogGopSetMode;
+      Gop->Blt                   = LogBlt;
+      Log (Cpu, "gop%d hooked: handle %x, fb %x size %x, mode %d of %d, %dx%d", (UINT64)mGopCount, (UINT64)(UINTN)Handles[I],
+           (UINT64)Gop->Mode->FrameBufferBase, (UINT64)Gop->Mode->FrameBufferSize, (UINT64)Gop->Mode->Mode,
+           (UINT64)Gop->Mode->MaxMode, (UINT64)Gop->Mode->Info->HorizontalResolution,
+           (UINT64)Gop->Mode->Info->VerticalResolution);
+      mGopCount++;
+    }
+
+    gBS->FreePool (Handles);
+  }
+
+  mConOut = gST->ConOut;
+  if (mConOut != NULL) {
+    mOrigConReset       = mConOut->Reset;
+    mOrigClear          = mConOut->ClearScreen;
+    mOrigTextSetMode    = mConOut->SetMode;
+    mOrigOutputString   = mConOut->OutputString;
+    mConOut->Reset        = LogConReset;
+    mConOut->ClearScreen  = LogClear;
+    mConOut->SetMode      = LogTextSetMode;
+    mConOut->OutputString = LogOutputString;
+    Log (Cpu, "conout hooked: %x (text mode %d of %d); fb lit %d", (UINT64)(UINTN)mConOut, (UINT64)mConOut->Mode->Mode,
+         (UINT64)mConOut->Mode->MaxMode, FbLit ());
+  }
+
+  FbPicture (Cpu, "ReadyToBoot");
+}
+
+STATIC
+VOID
+CreateEbsProbes (
+  VOID
+  );
 
 //
 // ReadyToBoot: the firmware drops to EL1 before it starts the boot option, so Windows' boot applications (bootmgr,
@@ -1074,9 +3580,133 @@ OnReadyToBoot (
   mEl2Regs.T0 = READ_SYSREG (cntpct_el0);
   ConReset ();
   Log (Cpu, "EL2 monitor: ReadyToBoot, dropping the firmware to EL1; the boot option starts there");
+  HookGraphics (Cpu);
+  CreateEbsProbes ();
   WriteBackDataCacheRange ((VOID *)(UINTN)mImageBase, (UINTN)mImageSize);   // other CPUs read it with the MMU off
   Woa64El2DropToEl1 (Cpu);
   __asm__ volatile ("mov x0, xzr\n hvc #0x4157" : : : "x0", "x1", "x2", "x3", "memory");
+}
+
+// boot 86: a CPU write inside an ExitBootServices handler clears the framebuffer (made read-only there, the boot
+// died). This handler names the writer: PC, LR, FAR, the PE image around the PC and its PDB path; then it makes the
+// framebuffer writable again and returns, so the store is retried and the boot goes on.
+STATIC EFI_CPU_ARCH_PROTOCOL  *mFbTrapCpu;
+STATIC UINT32                 mFbFaults;
+
+STATIC
+VOID
+EFIAPI
+OnFbWriteFault (
+  IN     EFI_EXCEPTION_TYPE  ExceptionType,
+  IN OUT EFI_SYSTEM_CONTEXT  SystemContext
+  )
+{
+  EFI_SYSTEM_CONTEXT_AARCH64  *C   = SystemContext.SystemContextAArch64;
+  UINT64                      Pc   = C->ELR;
+  UINT64                      Base = 0;
+  UINT64                      A;
+  CHAR8                       Pdb[96];
+
+  Pdb[0] = 0;
+  for (A = Pc & ~0xFFFULL; (A >= 0xC4000000ULL) && (A < 0xD8100000ULL) && (A > (Pc & ~0xFFFULL) - 0x800000ULL);
+       A -= 0x1000) {                                       // the PE image the PC is in (firmware RAM only)
+    if (*(volatile UINT16 *)(UINTN)A == 0x5A4D) {
+      Base = A;
+      break;
+    }
+  }
+
+  if (Base != 0) {
+    UINT32  Lfanew = *(volatile UINT32 *)(UINTN)(Base + 0x3C);
+    UINT32  Size   = *(volatile UINT32 *)(UINTN)(Base + Lfanew + 24 + 56);           // PE32+ SizeOfImage
+
+    for (A = Base; (Size < 0x800000) && (A + 4 < Base + Size); A += 4) {           // CodeView "RSDS", PDB at +24
+      if (*(volatile UINT32 *)(UINTN)A == 0x53445352) {
+        UINTN  K;
+
+        for (K = 0; K < sizeof (Pdb) - 1; K++) {
+          CHAR8  Ch = *(volatile CHAR8 *)(UINTN)(A + 24 + K);
+
+          if (Ch == 0) {
+            break;
+          }
+
+          Pdb[K] = Ch;
+        }
+
+        Pdb[K] = 0;
+        break;
+      }
+    }
+  }
+
+  Log (ThisCpu (), "FB WRITER: pc %x (image %x +%x) lr %x far %x esr %x x0 %x x1 %x x2 %x", Pc, Base, Pc - Base, C->LR,
+       C->FAR, C->ESR, C->X0, C->X1, C->X2);
+  Log (ThisCpu (), "FB WRITER: module %s", Pdb);
+  {                                                         // a short frame chain (x29)
+    UINT64  Fp = C->FP;
+    UINTN   N;
+
+    for (N = 0; (N < 6) && (Fp >= 0xC4000000ULL) && (Fp < 0xD8100000ULL); N++) {
+      Log (ThisCpu (), "FB WRITER: frame %d: ret %x", (UINT64)N, *(volatile UINT64 *)(UINTN)(Fp + 8));
+      Fp = *(volatile UINT64 *)(UINTN)Fp;
+    }
+  }
+
+  // writable again, then retry the store; the boot goes on (the handler stays in place but no longer fires)
+  mFbFaults++;
+  mFbTrapCpu->SetMemoryAttributes (mFbTrapCpu, FB_BASE, 0xA00000, EFI_MEMORY_WC | EFI_MEMORY_XP);
+}
+
+// what inside ExitBootServices clears the framebuffer: one event per group and TPL logs the lit count (handlers of
+// one group run highest TPL first, so these bracket the platform's handlers)
+STATIC
+VOID
+EFIAPI
+OnEbsProbe (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  Log (ThisCpu (), "ebs probe %s: fb lit %d", (CONST CHAR8 *)Context, FbLit ());
+
+  // boot 85: the clear comes after this probe (the last TPL_NOTIFY handler) and before TPL_CALLBACK+1. Map the
+  // framebuffer read-only here: the writer then takes a permission fault and the firmware's exception handler logs
+  // its PC and module to pstore (pmsg). Diagnostic only: the boot stops there.
+  // (boot 87 named the writer: CapsuleRuntimeDxe's DEBUG print, drawn by ZumaPkg's PstoreSerialPortLib, which clears
+  // the framebuffer at the bottom line; the Woa64 build now links Woa64PstoreSerialPortLib. Trap kept, switched off.)
+  if (FALSE && (AsciiStrCmp ((CONST CHAR8 *)Context, "EBS @notify") == 0)) {
+    EFI_STATUS  Status = gBS->LocateProtocol (&gEfiCpuArchProtocolGuid, NULL, (VOID **)&mFbTrapCpu);
+
+    if (!EFI_ERROR (Status)) {
+      Status = mFbTrapCpu->RegisterInterruptHandler (mFbTrapCpu, EXCEPT_AARCH64_SYNCHRONOUS_EXCEPTIONS, OnFbWriteFault);
+      Log (ThisCpu (), "ebs probe: sync exception handler registered: %x", (UINT64)Status);
+      Status = mFbTrapCpu->SetMemoryAttributes (mFbTrapCpu, FB_BASE, 0xA00000, EFI_MEMORY_WC | EFI_MEMORY_RO | EFI_MEMORY_XP);
+    }
+
+    Log (ThisCpu (), "ebs probe: framebuffer made read-only: %x (the next writer faults)", (UINT64)Status);
+  }
+}
+
+STATIC
+VOID
+CreateEbsProbes (
+  VOID
+  )
+{
+  // boot 84: the clear happens in the EBS group between TPL_NOTIFY+1 and our TPL_CALLBACK probe; these split it into
+  // the platform's TPL_NOTIFY handlers (all created before ours, so they run before our TPL_NOTIFY probe), levels
+  // 9..15, and its TPL_CALLBACK handlers
+  STATIC CONST EFI_TPL  Tpl[5]  = { TPL_NOTIFY + 1, TPL_NOTIFY, TPL_CALLBACK + 1, TPL_CALLBACK, TPL_APPLICATION + 1 };
+  STATIC CONST CHAR8    *Name[5] = { "EBS @notify+1", "EBS @notify", "EBS @callback+1", "EBS @callback", "EBS @app+1" };
+  EFI_EVENT  Event;
+  UINTN      I;
+
+  gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_NOTIFY + 1, OnEbsProbe, (VOID *)"before-EBS @notify+1",
+                      &gEfiEventBeforeExitBootServicesGuid, &Event);
+  for (I = 0; I < 5; I++) {
+    gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, Tpl[I], OnEbsProbe, (VOID *)Name[I], &gEfiEventExitBootServicesGuid, &Event);
+  }
 }
 
 STATIC
@@ -1089,12 +3719,28 @@ El2ExitBootServices (
 {
   EFI_STATUS  Status;
   UINT64      Caller = (UINT64)(UINTN)RETURN_ADDRESS (0);
+  STATIC UINT32  mEbsCalls;
+
+  if (++mEbsCalls <= 4) {
+    Log (ThisCpu (), "ExitBootServices called from %x: fb lit %d (gop calls %d, blts %d)", Caller, FbLit (),
+         (UINT64)mGopLogs, (UINT64)mGopBlts);
+    if (mEbsCalls == 1) {
+      FbPicture (ThisCpu (), "ExitBootServices entry");
+    }
+  }
 
   Status = mOrigExitBootServices (ImageHandle, MapKey);
   if (!EFI_ERROR (Status)) {
     mOsRunning = TRUE;
-    Log (ThisCpu (), "ExitBootServices done at EL%d (loader at %x): the OS owns the machine", (READ_SYSREG (CurrentEL) >> 2) & 3,
-         Caller);
+    mOsStart   = READ_SYSREG (cntpct_el0);
+    Log (ThisCpu (), "ExitBootServices done at EL%d (loader at %x): the OS owns the machine; fb lit %d",
+         (READ_SYSREG (CurrentEL) >> 2) & 3, Caller, FbLit ());
+    if (((READ_SYSREG (CurrentEL) >> 2) & 3) == 1) {
+      __asm__ volatile ("hvc #0x4158" : : : "x0", "memory");
+      // self-test: one read of UFSHCI CAP at EL1 must show in the trace
+      Log (ThisCpu (), "stage 2 self-test: UFSHCI CAP %x, VER %x", (UINT64)*(volatile UINT32 *)(UINTN)0x13200000ULL,
+           (UINT64)*(volatile UINT32 *)(UINTN)0x13200008ULL);
+    }
   }
 
   return Status;
