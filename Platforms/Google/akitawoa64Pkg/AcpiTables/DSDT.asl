@@ -26,18 +26,16 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "AKIOS ", "AKITAWOA", 0x00000002)
         // UFS host (samsung,exynos-ufs, ufs@13200000): HCI, vendor HCI, UniPro, UFS-P (protector), PHY, CPort
         Device (UFS0)
         {
-            Name (_HID, "AKWP0001")
-            Name (_CLS, Package () { 0x01, 0x09, 0x01 })  // mass storage / UFS / UFSHCI: ACPI\CC_010901, storufs
+            Name (_HID, "QCOM24A5")              // storufs.inf's Qualcomm UFS ID (in the image's DriverDatabase)
+            Name (_CID, "ACPI\\CC_010901")       // taken verbatim (backslash): storufs.inf's generic UFSHCI ID
+            Name (_CLS, Package () { 0x01, 0x09, 0x01 })  // mass storage / UFS / UFSHCI (ACPI\CLS_0001&SUBCLS_0009&PI_01)
             Name (_UID, 0)
             Name (_CCA, 0)                      // not cache-coherent
             Name (_CRS, ResourceTemplate ()
             {
-                Memory32Fixed (ReadWrite, 0x13200000, 0x00000200)
-                Memory32Fixed (ReadWrite, 0x13201100, 0x00000200)
-                Memory32Fixed (ReadWrite, 0x13280000, 0x00008000)
-                Memory32Fixed (ReadWrite, 0x132A0000, 0x0000A014)
-                Memory32Fixed (ReadWrite, 0x13204000, 0x00004000)
-                Memory32Fixed (ReadWrite, 0x13208000, 0x00000804)
+                // one range, as on Qualcomm (storufs' QCOM24A5 path reaches the PHY at HCI + 0x3000): UFSHCI,
+                // vendor HCI, UniPro, CPort. The Exynos PHY and FMP stay the firmware's (set up before ExitBootServices)
+                Memory32Fixed (ReadWrite, 0x13200000, 0x00010000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 498 }
             })
         }
@@ -58,7 +56,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "AKIOS ", "AKITAWOA", 0x00000002)
         }
 
         // display: DECON0 (drmdecon@19470000, main registers) and the DSI host (drmdsim@19440000); the firmware's
-        // framebuffer (GOP) is what Windows' basic display driver uses until a driver for these exists
+        // framebuffer (GOP, A8R8G8B8 1080 x 2400, scanned out by DECON0 from DRAM) is drawn by Woa64Display
         Device (DSP0)
         {
             Name (_HID, "AKWP0003")
@@ -67,8 +65,9 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "AKIOS ", "AKITAWOA", 0x00000002)
             {
                 Memory32Fixed (ReadWrite, 0x19470000, 0x00006000)
                 Memory32Fixed (ReadWrite, 0x19440000, 0x00000300)
-                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 275 }   // frame start
-                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 274 }   // frame done
+                Memory32Fixed (ReadWrite, 0xFAC00000, 0x00A00000)                     // framebuffer (Display Reserved)
+                // DECON0 frame start/done (SPI 275/274) are left out until a driver services them: Woa64Display only
+                // copies into the framebuffer, and an unclaimed level interrupt would storm
             })
         }
     }
