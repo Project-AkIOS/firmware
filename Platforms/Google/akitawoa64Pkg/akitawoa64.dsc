@@ -101,7 +101,7 @@
   #
   # Storage
   #
-  ZumaPkg/Drivers/ZumaUfsDxe/ZumaUfsDxe.inf
+  akitawoa64Pkg/Drivers/Woa64UfsDxe/Woa64UfsDxe.inf   # ZumaUfsDxe with the Windows partitions writable
   akitaPkg/Drivers/AkitaSlotDxe/AkitaSlotDxe.inf
   # Windows on ARM64 (woa64) drivers (akitawoa64Pkg only)
   akitawoa64Pkg/Drivers/Woa64ConsoleDxe/Woa64ConsoleDxe.inf

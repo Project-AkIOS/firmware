@@ -1,0 +1,48 @@
+##
+#  zuma's UFS host controller for Windows (writes: MainOS, Data, EFIESP; a copy of ZumaPkg's ZumaUfsDxe)
+#  --, brought up from scratch, as an EFI SCSI pass-through (read only).
+#
+#  Copyright (c) 2026, AkIOS contributors.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010019
+  BASE_NAME      = Woa64UfsDxe
+  FILE_GUID      = 348A637A-AEBB-4D97-8B3C-2127EA796B94
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 0.1
+  ENTRY_POINT    = ZumaUfsDxeEntry
+
+[Sources]
+  Woa64UfsDxe.c
+  Ufshci.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+  SiliciumPkg/SiliciumPkg.dec
+  ZumaPkg/ZumaPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  DevicePathLib
+  IoLib
+  MemoryAllocationLib
+  MemoryMapHelperLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+  ZumaUfsCalLib
+
+[Protocols]
+  gEfiDevicePathProtocolGuid        ## PRODUCES
+  gEfiExtScsiPassThruProtocolGuid   ## PRODUCES
+  gEfiPartitionInfoProtocolGuid     ## NOTIFY
+  gEfiBlockIoProtocolGuid           ## CONSUMES
+
+[Depex]
+  TRUE

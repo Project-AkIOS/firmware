@@ -28,7 +28,7 @@
 !endif
 
 
-  INF ZumaPkg/Drivers/ZumaUfsDxe/ZumaUfsDxe.inf
+  INF akitawoa64Pkg/Drivers/Woa64UfsDxe/Woa64UfsDxe.inf
   INF MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf
   INF MdeModulePkg/Bus/Scsi/ScsiDiskDxe/ScsiDiskDxe.inf
   INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
