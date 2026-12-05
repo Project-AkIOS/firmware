@@ -83,7 +83,7 @@
   #
   # Memory Libraries
   #
-  MemoryMapLib|akitaPkg/Library/MemoryMapLib/MemoryMapLib.inf
+  MemoryMapLib|akitawoa64Pkg/Library/Woa64MemoryMapLib/Woa64MemoryMapLib.inf
   # the clock: a 2016 date (WOA64_RTC_BASE) plus the arch counter, in place of SiliciumPkg's null library
   RealTimeClockLib|akitawoa64Pkg/Library/Woa64RtcLib/Woa64RtcLib.inf
 
