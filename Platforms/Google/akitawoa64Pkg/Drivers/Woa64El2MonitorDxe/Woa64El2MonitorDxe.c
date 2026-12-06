@@ -63,7 +63,7 @@
 #define SUSPEND_BUDGET    30                   // CPU_SUSPEND calls logged per CPU
 #define OTHER_BUDGET      30                   // unexpected traps logged per CPU
 #define SUMMARY_PERIOD    (5 * CNT_FREQ)
-#define TRACE_BUDGET      3                    // stack traces per CPU (reads of rarely read MMU registers)
+#define TRACE_BUDGET      0                    // stack traces per CPU (reads of rarely read MMU registers)
 #define NT_TIMESTAMP      0x57A58BEEu          // 14901 ntoskrnl.exe
 #define NT_BUGCHECK_RVA   0x2C19A0ULL          // its KiBugCheckData (code, 4 parameters)
 #define NT_MODULELIST_RVA 0x2B63B0ULL          // its PsLoadedModuleList (exported)
@@ -78,7 +78,10 @@
 #define HVC_TRACE         0x415A               // a Woa64 driver's bring-up trace point: x0 = 4-char tag, x1/x2 = values
 #define TRACE_HVC_BUDGET  200
 #define UFS_BLOCK         0x13200000ULL        // the 2 MiB block holding the UFS host (DSDT UFS0)
-#define UFS_LOG_BUDGET    16000                // UFS accesses logged (repeats of the same access are counted)
+#define UFS_LOG_BUDGET    0                    // UFS register accesses logged (16000 while the storage path was
+                                               // brought up); 0: only counted, for the summary
+#define UFS_VERBOSE       0                    // 1: every UFS request and response, bounce and shadow decisions
+#define MMU_VERBOSE       0                    // 1: trapped MMU register writes, idle samples
 #define HCR_TSC           (1ULL << 19)
 #define HCR_TWI           (1ULL << 13)
 #define HCR_APK           (1ULL << 40)
@@ -669,10 +672,24 @@ GuestRead32 (
 #define EXC_LOG_BUDGET    80
 #define MDCR_TDE          (1ULL << 8)
 STATIC UINT64           mBpVa;                 // the breakpoint's VA once ntoskrnl is found
+STATIC UINT64           mBp2Va;                // breakpoints 2, 3: NtCreateFile, NtOpenFile (paths opened while the
+STATIC UINT64           mBp3Va;                // watched service starts)
+STATIC UINT32           mWatchState;           // the watched service's last sampled state (2: START_PENDING)
+STATIC UINT64           mBp4Va;                // breakpoint 4: IoCreateDevice (which drivers' DriverEntry got that far)
+STATIC UINT64           mBp5Va;                // breakpoint 5: PsSetCreateProcessNotifyRoutineEx, then its return
+STATIC UINT64           mBp5Ret[NCPU];
+STATIC UINT64           mScDtb;                // sihost.exe: its system calls are logged (LogUserSyscall)
+STATIC UINT64           mTraceEp[4];           // their EPROCESS
+STATIC UINT64           mTraceDtb[4];          // processes whose file opens are logged (TRACE_PROCESS names)
 STATIC UINT64           mBp1Va;                // breakpoint 1: nt FUN_1404a0b18 (image load config check)
 STATIC UINT32           mLcfgLogged;
 #define NT_LCFG_RVA       0x90BB0ULL      // KeBugCheckEx
 #define BCR_ON            ((0xFULL << 5) | (1ULL << 1) | 1)
+#define NT_CREATEFILE_RVA 0x3EEAD0ULL     // 14901 ntoskrnl.exe: NtCreateFile, NtOpenFile (x2 = OBJECT_ATTRIBUTES)
+#define NT_OPENFILE_RVA   0x3F0330ULL
+#define NT_IOCREATEDEVICE_RVA  0x3E5E90ULL     // x2 = DeviceName
+#define NT_PSNOTIFYEX_RVA      0x524C00ULL     // PsSetCreateProcessNotifyRoutineEx (x0 = routine)
+#define OPEN_LOG_BUDGET   6000
 STATIC UINT32           mExcLogged;
 STATIC UINT64           mMdscrShadow[NCPU];
 STATIC BOOLEAN          mBpArmed[NCPU];
@@ -685,7 +702,7 @@ BpArm (
 {
   UINT64  Mdscr;
 
-  if ((mBpVa == 0) || mBpArmed[Cpu] || (mExcLogged >= EXC_LOG_BUDGET)) {
+  if ((mBpVa == 0) || mBpArmed[Cpu]) {     // the breakpoints stay when the exception log budget is used up
     return;
   }
 
@@ -693,12 +710,22 @@ BpArm (
   __asm__ volatile ("msr dbgbvr0_el1, %0" : : "r" (mBpVa));
   __asm__ volatile ("msr dbgbvr1_el1, %0" : : "r" (mBp1Va));
   __asm__ volatile ("msr dbgbcr1_el1, %0" : : "r" (BCR_ON));
+  __asm__ volatile ("msr dbgbvr2_el1, %0" : : "r" (mBp2Va));
+  __asm__ volatile ("msr dbgbvr3_el1, %0" : : "r" (mBp3Va));
+  __asm__ volatile ("msr dbgbcr2_el1, %0\n msr dbgbcr3_el1, %0" : : "r" (BCR_ON));
+  __asm__ volatile ("msr dbgbvr4_el1, %0" : : "r" (mBp4Va));
+  __asm__ volatile ("msr dbgbvr5_el1, %0" : : "r" (mBp5Va));
+  __asm__ volatile ("msr dbgbcr4_el1, %0\n msr dbgbcr5_el1, %0" : : "r" (BCR_ON));
   __asm__ volatile ("msr dbgbcr0_el1, %0" : : "r" ((0xFULL << 5) | (1ULL << 1) | 1));   // BAS all, PMC EL1, on
   __asm__ volatile ("mrs %0, mdscr_el1" : "=r" (Mdscr));
   __asm__ volatile ("msr mdscr_el1, %0" : : "r" (Mdscr | (1ULL << 15)));                // MDE
   __asm__ volatile ("mrs %0, mdcr_el2" : "=r" (Mdscr));
   __asm__ volatile ("msr mdcr_el2, %0\n isb" : : "r" (Mdscr | MDCR_TDE) : "memory");
   mBpArmed[Cpu] = TRUE;
+  // which core this is and whether it can run AArch32 at EL0 (ID_AA64PFR0_EL1.EL0, bits 3:0: 1 = AArch64 only,
+  // 2 = AArch32 too)
+  Log (Cpu, "core: midr %x id_aa64pfr0 %x (EL0 %d)", READ_SYSREG (midr_el1), READ_SYSREG (id_aa64pfr0_el1),
+       READ_SYSREG (id_aa64pfr0_el1) & 0xF);
   {
     UINT64  B, C, D;
 
@@ -713,7 +740,7 @@ BpDisarm (
   UINTN  Cpu
   )
 {
-  __asm__ volatile ("msr dbgbcr0_el1, xzr\n msr dbgbcr1_el1, xzr\n isb" : : : "memory");
+  __asm__ volatile ("msr dbgbcr0_el1, xzr\n msr dbgbcr1_el1, xzr\n msr dbgbcr2_el1, xzr\n msr dbgbcr3_el1, xzr\n msr dbgbcr4_el1, xzr\n msr dbgbcr5_el1, xzr\n isb" : : : "memory");
   mBpArmed[Cpu] = FALSE;
 }
 
@@ -800,6 +827,10 @@ ModuleOf (
     if ((Ts == NT_TIMESTAMP) && (mBugCheckPa == 0) && GuestPa (P + NT_BUGCHECK_RVA, &mBugCheckPa)) {
       mNtBase = P;
       mBp1Va  = P + NT_LCFG_RVA;
+      mBp2Va  = P + NT_CREATEFILE_RVA;
+      mBp4Va  = P + NT_IOCREATEDEVICE_RVA;
+      mBp5Va  = P + NT_PSNOTIFYEX_RVA;
+      mBp3Va  = P + NT_OPENFILE_RVA;
       mBpVa   = P + NT_CSPECIFIC_RVA;                    // exception tracing (BpArm at each CPU's next WFI)
       Log (Cpu, "ntoskrnl found: KiBugCheckData at %x (pa %x)", P + NT_BUGCHECK_RVA, mBugCheckPa);
       NtPatchUnpredictable (Cpu, P);
@@ -1088,6 +1119,631 @@ LogModules (
   }
 }
 
+// one line per loaded module of a process, with its base and size (to place user-mode addresses)
+STATIC
+VOID
+LogModuleBases (
+  UINTN   Cpu,
+  UINT64  Eprocess,
+  UINT64  Dtb
+  )
+{
+  UINT64  Peb = 0;
+  UINT64  Ldr;
+  UINT64  Head;
+  UINT64  Entry;
+  UINT64  Base;
+  UINT64  Size;
+  CHAR8   Name[40];
+  UINTN   Count = 0;
+
+  if (!GuestRead64 (Eprocess + 0x3A0, &Peb) || (Peb == 0) || !SpaceRead64 (Dtb, Peb + 0x18, &Ldr) ||
+      !SpaceRead64 (Dtb, Ldr + 0x10, &Entry))
+  {
+    return;
+  }
+
+  Head = Ldr + 0x10;
+  while ((Entry != Head) && (Entry != 0) && (Count++ < 200)) {
+    Base = 0;
+    Size = 0;
+    SpaceUnicode (Dtb, Entry + 0x58, Name, sizeof (Name));
+    SpaceRead64 (Dtb, Entry + 0x30, &Base);
+    SpaceRead64 (Dtb, Entry + 0x40, &Size);
+    Log (Cpu, "  umod %x %x %s", Base, Size & 0xFFFFFFFF, Name);
+    if (!SpaceRead64 (Dtb, Entry, &Entry)) {
+      break;
+    }
+  }
+}
+
+// the system calls of one process, with the object names of those that open something by name; from the moment
+// it looks for ExecModelClient.dll
+STATIC
+VOID
+LogUserSyscall (
+  UINTN        Cpu,
+  EL2_FRAME    *F,
+  UINT64       Num
+  )
+{
+  STATIC UINT32   mCalls;
+  STATIC BOOLEAN  mArmed;
+  UINT64          Dtb = READ_SYSREG (ttbr0_el1) & 0x0000FFFFFFFFF000ULL;
+  UINT64          Oa  = 0;
+  UINT64          Us  = 0;
+  UINT64          Root = 0;
+  CHAR8           Name[120];
+  UINTN           I;
+
+  STATIC UINT64   mLast[NCPU][3];
+  STATIC UINT32   mStrings;
+
+  if ((mScDtb == 0) || (Dtb != mScDtb) || (mCalls >= 4500)) {
+    return;
+  }
+
+  if ((mLast[Cpu][0] == Num) && (mLast[Cpu][1] == F->X[29]) && (mLast[Cpu][2] == F->X[30])) {
+    return;                                                         // the same call (its syndrome is read 3 times)
+  }
+
+  mLast[Cpu][0] = Num;
+  mLast[Cpu][1] = F->X[29];
+  mLast[Cpu][2] = F->X[30];
+
+  switch (Num) {
+    case 0x12: case 0x112: case 0x113: case 0x1D:                   // NtOpenKey(Ex, Transacted), NtCreateKey
+    case 0x40: case 0x48: case 0x37: case 0x4A:                     // NtOpenEvent, NtCreateEvent, NtOpen/CreateSection
+    case 0x55: case 0x33: case 0x58: case 0x11F:                    // NtCreateFile, NtOpenFile, directory, symlink
+    case 0x116: case 0xAA: case 0x11D: case 0xAB:                   // mutant, semaphore, named pipe
+      Oa = F->X[2];
+      break;
+    case 0x3D: case 0x136:                                          // NtQuery(Full)AttributesFile
+      Oa = F->X[0];
+      break;
+    case 0x76:                                                      // NtAlpcConnectPortEx
+      Oa = F->X[1];
+      break;
+    case 0x75: case 0x17:                                           // NtAlpcConnectPort, NtQueryValueKey
+      Us = F->X[1];
+      break;
+    default:
+      break;
+  }
+
+  Name[0] = 0;
+  if (Oa != 0) {
+    SpaceRead64 (Dtb, Oa + 8, &Root);
+    SpaceRead64 (Dtb, Oa + 0x10, &Us);
+  }
+
+  if (Us != 0) {
+    SpaceUnicode (Dtb, Us, Name, sizeof (Name));
+  }
+
+  if (!mArmed) {
+    for (I = 0; (Name[I] != 0) && (Name[I + 9] != 0); I++) {
+      if ((Name[I] == 'E') && (Name[I + 1] == 'x') && (Name[I + 4] == 'M') && (Name[I + 9] == 'C')) {
+        mArmed = TRUE;                                              // ExecModelClient
+      }
+    }
+
+    if (!mArmed) {
+      return;
+    }
+  }
+
+  if ((Num == 0x37) && (Name[0] == 'D') && (Name[1] == 'B') && (Name[2] == 'W')) {
+    // OutputDebugString looks for a debugger's buffer (DBWIN_BUFFER): the text is still on its stack. Any stack
+    // word that points at 24 or more printable characters is shown.
+    UINT64  Seen[3] = { 0, 0, 0 };
+    UINTN   Found = 0;
+    UINTN   W;
+
+    for (W = 0; (W < 0x140) && (Found < 3) && (mStrings < 240); W++) {
+      UINT64  V = 0;
+      UINT64  Q[3];
+      CHAR8   Text[200];
+      UINTN   N;
+      UINTN   K;
+
+      if (!SpaceRead64 (Dtb, F->X[29] + W * 8, &V)) {
+        break;
+      }
+
+      if ((V < 0x10000) || ((V >> 47) != 0) || (V == Seen[0]) || (V == Seen[1]) || (V == Seen[2])) {
+        continue;
+      }
+
+      if (!SpaceRead64 (Dtb, V, &Q[0]) || !SpaceRead64 (Dtb, V + 8, &Q[1]) || !SpaceRead64 (Dtb, V + 16, &Q[2])) {
+        continue;
+      }
+
+      for (K = 0; K < 24; K++) {
+        UINT8  C = (UINT8)(Q[K / 8] >> ((K & 7) * 8));
+
+        if ((C < 0x20) || (C > 0x7E)) {
+          break;
+        }
+      }
+
+      if (K < 24) {
+        continue;
+      }
+
+      for (N = 0; N < sizeof (Text) - 1; N++) {
+        UINT8  C;
+
+        if (((N & 7) == 0) && !SpaceRead64 (Dtb, V + N, &Q[0])) {
+          break;
+        }
+
+        C = (UINT8)(Q[0] >> ((N & 7) * 8));
+        if (C == 0) {
+          break;
+        }
+
+        Text[N] = ((C >= 0x20) && (C <= 0x7E)) ? (CHAR8)C : ' ';
+      }
+
+      Text[N]       = 0;
+      Seen[Found++] = V;
+      mStrings++;
+      Log (Cpu, "dbg %s", Text);
+    }
+
+    return;
+  }
+
+  if ((Num == 0xF) || (Num == 0x17) || (Num == 0x50) || (Num == 0x16)) {   // NtClose, NtQueryValueKey, ...: too many
+    return;
+  }
+
+  mCalls++;
+  if ((Oa != 0) || (Us != 0)) {
+    Log (Cpu, "scn %x root %x %s | lr %x", Num, Root & 0xFFFFFFFF, Name, F->X[30]);
+  } else {
+    Log (Cpu, "sc %x: %x %x %x %x lr %x", Num, F->X[0], F->X[1], F->X[2], F->X[3], F->X[30]);
+  }
+}
+
+// 8 bytes at a kernel address that need not be 8-byte aligned (SIDs are 4-byte aligned)
+STATIC
+UINT64
+U64 (
+  UINT64  Va
+  )
+{
+  UINTN  Shift = (UINTN)(Va & 7) * 8;
+
+  if (Shift == 0) {
+    return G64 (Va);
+  }
+
+  return (G64 (Va & ~7ULL) >> Shift) | (G64 ((Va & ~7ULL) + 8) << (64 - Shift));
+}
+
+// one SID (kernel address) as "tag: rev auth sub sub ..." (hex)
+STATIC
+BOOLEAN
+LogSid (
+  UINTN        Cpu,
+  CONST CHAR8  *Tag,
+  UINT64       Sid,
+  UINT64       Attr
+  )
+{
+  UINT64  H = U64 (Sid);
+  UINT64  Sub[8];
+  UINTN   Count = (UINTN)((H >> 8) & 0xFF);
+  UINTN   N;
+
+  if (((H & 0xFF) != 1) || (Count == 0) || (Count > 15) || ((H >> 16) & 0xFFFFFFFFFF)) {
+    return FALSE;
+  }
+
+  for (N = 0; N < 8; N++) {
+    Sub[N] = (N < Count) ? (U64 (Sid + 8 + 4 * N) & 0xFFFFFFFF) : 0;
+  }
+
+  Log (Cpu, "  %s: S-1-%d n%d attr %x: %d %d %d %d", Tag, H >> 56, (UINT64)Count, Attr & 0xFFFFFFFF, Sub[0], Sub[1],
+       Sub[2], Sub[3]);
+  if (Count > 4) {
+    Log (Cpu, "      + %d %d %d %d", Sub[4], Sub[5], Sub[6], Sub[7]);
+  }
+
+  return TRUE;
+}
+
+// the primary token of a process: user and groups, then anything that looks like a list of SIDs (capabilities) or
+// a single SID (package). nt 14901 ARM64: EPROCESS.Token +0x308 (PsReferencePrimaryToken), TOKEN.SessionId +0x78
+// (SeQuerySessionIdToken), hence UserAndGroupCount +0x7C and UserAndGroups +0x98 as on the other 64-bit builds.
+STATIC
+VOID
+LogToken (
+  UINTN   Cpu,
+  UINT64  Process
+  )
+{
+  UINT64  Token = G64 (Process + 0x308) & ~0xFULL;
+  UINT64  Count = G32 (Token + 0x7C);
+  UINT64  List  = G64 (Token + 0x98);
+  UINTN   N;
+  UINTN   At;
+
+  Log (Cpu, "token %x: session %d, %d groups at %x", Token, (UINT64)G32 (Token + 0x78), Count, List);
+  for (N = 0; (N < Count) && (N < 48); N++) {
+    if (!LogSid (Cpu, "grp", G64 (List + 16 * N), G64 (List + 16 * N + 8))) {
+      Log (Cpu, "  grp? %x: %x %x", G64 (List + 16 * N), G64 (G64 (List + 16 * N)), G64 (G64 (List + 16 * N) + 8));
+    }
+  }
+
+  for (At = 0xA0; At < 0x480; At += 8) {
+    UINT64  P = G64 (Token + At);
+
+    if ((P >> 48) != 0xFFFF) {
+      continue;
+    }
+
+    if (At == 0xA8) {                                         // PrimaryGroup: one of the groups above
+      continue;
+    }
+
+    if (LogSid (Cpu, "sid", P, At)) {                          // a SID itself (attr = the field's offset)
+      continue;
+    }
+
+    if ((G64 (P) >> 48) == 0xFFFF) {                          // an array of SID_AND_ATTRIBUTES?
+      for (N = 0; N < 128; N++) {
+        if (((G64 (P + 16 * N) >> 48) != 0xFFFF) || !LogSid (Cpu, "cap", G64 (P + 16 * N), At)) {
+          break;
+        }
+      }
+    }
+  }
+}
+
+// a traced process raises an unhandled exception or ends itself: where from (frame-pointer chain of its stack)
+STATIC
+VOID
+LogUserStack (
+  UINTN        Cpu,
+  EL2_FRAME    *F,
+  UINT64       Num
+  )
+{
+  STATIC UINT32   mLogged;
+  STATIC BOOLEAN  mModules[4];
+  UINT64          Dtb = READ_SYSREG (ttbr0_el1) & 0x0000FFFFFFFFF000ULL;
+  UINT64          Fp;
+  UINT64          V[4];
+  UINTN           T;
+  UINTN           N;
+
+  for (T = 0; T < 4; T++) {
+    if ((mTraceDtb[T] != 0) && (mTraceDtb[T] == Dtb)) {
+      break;
+    }
+  }
+
+  if ((T == 4) || (mLogged >= 16)) {
+    return;
+  }
+
+  mLogged++;
+  Log (Cpu, "usvc %x: pc %x x0 %x x1 %x x2 %x fp %x lr %x", Num, READ_SYSREG (elr_el1), F->X[0], F->X[1], F->X[2],
+       F->X[29], F->X[30]);
+  Log (Cpu, "  x19.. %x %x %x %x %x", F->X[19], F->X[20], F->X[21], F->X[22], F->X[23]);
+  Log (Cpu, "  x24.. %x %x %x %x %x", F->X[24], F->X[25], F->X[26], F->X[27], F->X[28]);
+  if (mLogged == 1) {
+    LogToken (Cpu, mTraceEp[T]);
+  }
+
+  if (Num == 0x155) {                                         // NtRaiseException (record, context, first chance)
+    for (N = 0; N < 4; N++) {
+      V[N] = 0;
+    }
+
+    SpaceRead64 (Dtb, F->X[0], &V[0]);
+    SpaceRead64 (Dtb, F->X[0] + 0x10, &V[1]);
+    SpaceRead64 (Dtb, F->X[0] + 0x20, &V[2]);
+    SpaceRead64 (Dtb, F->X[0] + 0x28, &V[3]);
+    Log (Cpu, "  record: code/flags %x address %x params %x %x", V[0], V[1], V[2], V[3]);
+    V[0] = V[1] = V[2] = 0;
+    SpaceRead64 (Dtb, F->X[1] + 0x108, &V[0]);
+    SpaceRead64 (Dtb, F->X[1] + 0xF8, &V[1]);
+    SpaceRead64 (Dtb, F->X[1] + 0xF0, &V[2]);
+    Log (Cpu, "  context: pc %x lr %x fp %x", V[0], V[1], V[2]);
+    Fp = V[2];
+    if (mLogged <= 1) {                                       // the text (UTF-16) on the stack above the raise: the
+      CHAR8   Text[150];                                      // message of the code that reports the error
+      UINTN   Len   = 0;
+      UINTN   Found = 0;
+      UINT64  At;
+      UINT64  Q = 0;
+
+      for (At = Fp & ~7ULL; (At < (Fp & ~7ULL) + 0x2C00) && (Found < 24); At += 2) {
+        UINT16  C;
+
+        if (((At & 7) == 0) && !SpaceRead64 (Dtb, At, &Q)) {
+          break;
+        }
+
+        C = (UINT16)(Q >> ((At & 7) * 8));
+        if ((C >= 0x20) && (C < 0x7F) && (Len < sizeof (Text) - 1)) {
+          Text[Len++] = (CHAR8)C;
+        } else {
+          if (Len >= 8) {
+            Text[Len] = 0;
+            Found++;
+            Log (Cpu, "  wstr %s", Text);
+          }
+
+          Len = 0;
+        }
+      }
+    }
+
+    for (N = 0; (N < 24) && (Fp != 0) && ((Fp & 7) == 0); N++) {
+      V[0] = V[1] = 0;
+      if (!SpaceRead64 (Dtb, Fp, &V[0]) || !SpaceRead64 (Dtb, Fp + 8, &V[1])) {
+        break;
+      }
+
+      Log (Cpu, "  cframe %x", V[1]);
+      Fp = V[0];
+    }
+  }
+
+  Fp = F->X[29];
+  for (N = 0; (N < 28) && (Fp != 0) && ((Fp & 7) == 0); N++) {
+    V[0] = V[1] = 0;
+    if (!SpaceRead64 (Dtb, Fp, &V[0]) || !SpaceRead64 (Dtb, Fp + 8, &V[1])) {
+      break;
+    }
+
+    Log (Cpu, "  uframe %x", V[1]);
+    if ((N < 12) && (mLogged <= 1)) {                         // the locals above each frame record (first report only)
+      UINT64  W[6];
+      UINTN   R;
+      UINTN   C;
+
+      for (R = 0; R < 3; R++) {
+        for (C = 0; C < 6; C++) {
+          W[C] = 0;
+          SpaceRead64 (Dtb, Fp + 0x10 + (R * 6 + C) * 8, &W[C]);
+        }
+
+        Log (Cpu, "   ustk %x: %x %x %x %x %x %x", Fp + 0x10 + R * 48, W[0], W[1], W[2], W[3], W[4], W[5]);
+      }
+    }
+
+    Fp = V[0];
+  }
+
+  if (!mModules[T]) {
+    mModules[T] = TRUE;
+    LogModuleBases (Cpu, mTraceEp[T], Dtb);
+  }
+}
+
+// services.exe keeps one SERVICE_RECORD per service (list links, then a pointer to the service name, later the
+// SERVICE_STATUS and the start error). No symbols for it, so: find the UTF-16 name in the process, then every pointer
+// to that string, and dump the words around each pointer; the record is recognised offline. Read-only.
+#define SVC_NAMES  5
+#define SVC_STRS   12
+#define SVC_PTRS   4
+
+STATIC CONST CHAR8  mSvcName[SVC_NAMES][20] = { "execmanservice", "StorageSvc", "LaunchAppSvc", "AccountProvSvc",
+                                                "staterepository" };   // no pointers: no relocations
+STATIC UINT64       mSvcStr[SVC_NAMES][SVC_STRS];
+STATIC UINTN        mSvcStrCount[SVC_NAMES];
+STATIC UINTN        mSvcPtrCount[SVC_NAMES];
+STATIC UINT64       mSvcDtb;
+STATIC UINT64       mWatchRec;                                // SERVICE_RECORD (services.exe VA) of mSvcName[0]
+STATIC UINT64       mWatchDtb;
+STATIC UINT64       mServicesDtb;                             // services.exe, for the dump at Windows' own restart
+STATIC UINTN        mSvcPages;
+STATIC BOOLEAN      mSvcAll;                                  // list every service record (one line each), not the named ones
+
+STATIC
+VOID
+SvcPage (
+  UINTN   Cpu,
+  UINT64  Va,
+  UINT64  Pa,
+  UINTN   Pass
+  )
+{
+  volatile UINT16  *W = (volatile UINT16 *)(UINTN)Pa;
+  volatile UINT64  *Q = (volatile UINT64 *)(UINTN)Pa;
+  UINTN            N;
+  UINTN            I;
+  UINTN            K;
+
+  if (Pass == 0) {
+    mSvcPages++;
+    for (N = 0; N < SVC_NAMES; N++) {
+      CONST CHAR8  *S  = mSvcName[N];
+      UINTN        Len;
+
+      for (Len = 0; S[Len] != 0; Len++) {
+      }
+
+      for (I = 0; I + Len + 1 <= 2048; I++) {
+        if (W[I] != (UINT16)S[0]) {
+          continue;
+        }
+
+        for (K = 1; (K < Len) && (W[I + K] == (UINT16)S[K]); K++) {
+        }
+
+        if ((K == Len) && (W[I + Len] == 0) && (mSvcStrCount[N] < SVC_STRS)) {
+          mSvcStr[N][mSvcStrCount[N]++] = Va + I * 2;
+        }
+      }
+    }
+
+    return;
+  }
+
+  if (mSvcAll) {                                              // every "sErv" record: name, state, exit codes, start type
+    for (I = 0; I < 512; I += 2) {
+      UINT64  At = Va + I * 8;
+      UINT64  D[4];
+      UINT64  C;
+      CHAR8   Name[40];
+
+      if ((UINT32)Q[I] != 0x76724573) {
+        continue;
+      }
+
+      D[0] = D[1] = D[2] = D[3] = 0;
+      if (!SpaceRead64 (mSvcDtb, At + 0x10, &D[0]) || (D[0] == 0) || ((D[0] >> 47) != 0)) {
+        continue;
+      }
+
+      for (K = 0; K < sizeof (Name) - 1; K++) {
+        C = 0;
+        if (((K & 3) == 0) && !SpaceRead64 (mSvcDtb, D[0] + K * 2, &D[3])) {
+          break;
+        }
+
+        C = (D[3] >> ((K & 3) * 16)) & 0xFFFF;
+        if ((C < 0x20) || (C > 0x7E)) {
+          break;
+        }
+
+        Name[K] = (CHAR8)C;
+      }
+
+      Name[K] = 0;
+      if ((K < 2) || (C != 0)) {
+        continue;
+      }
+
+      SpaceRead64 (mSvcDtb, At + 0x48, &D[0]);                // type, state
+      SpaceRead64 (mSvcDtb, At + 0x50, &D[1]);                // controls accepted, Win32 exit code
+      SpaceRead64 (mSvcDtb, At + 0x58, &D[2]);                // specific exit code, checkpoint
+      SpaceRead64 (mSvcDtb, At + 0x60, &D[3]);                // wait hint, start type
+      Log (Cpu, "sr %s: state %d exit %x specific %x start %d type %x", Name, D[0] >> 32, D[1] >> 32, D[2] & 0xFFFFFFFF,
+           (D[3] >> 32) & 0xFF, D[0] & 0xFFFFFFFF);
+    }
+
+    return;
+  }
+
+  for (I = 0; I < 512; I++) {
+    UINT64  V = Q[I];
+
+    if ((V == 0) || ((V >> 47) != 0)) {
+      continue;
+    }
+
+    for (N = 0; N < SVC_NAMES; N++) {
+      for (K = 0; K < mSvcStrCount[N]; K++) {
+        if ((V == mSvcStr[N][K]) && (mSvcPtrCount[N] < SVC_PTRS)) {
+          UINT64  At = Va + I * 8;
+          UINT64  D[4];
+          UINTN   L;
+          UINTN   J;
+
+          D[0] = 0;
+          SpaceRead64 (mSvcDtb, At - 0x10, &D[0]);
+          if ((UINT32)D[0] != 0x76724573) {                    // "sErv": only the service record itself
+            continue;
+          }
+
+          mSvcPtrCount[N]++;
+          if (N == 0) {
+            mWatchRec = At - 0x10;                             // the first name's record is watched from now on
+            mWatchDtb = mSvcDtb;
+          }
+
+          Log (Cpu, "    svcrec %s: pointer at %x to name at %x", mSvcName[N], At, V);
+          for (L = 0; L < 8; L++) {
+            for (J = 0; J < 4; J++) {
+              D[J] = 0;
+              SpaceRead64 (mSvcDtb, At - 0x10 + (L * 4 + J) * 8, &D[J]);
+            }
+
+            Log (Cpu, "      +%x: %x %x %x %x", (UINT64)(L * 32), D[0], D[1], D[2], D[3]);
+          }
+        }
+      }
+    }
+  }
+}
+
+STATIC
+VOID
+LogServiceRecords (
+  UINTN   Cpu,
+  UINT64  Dtb
+  )
+{
+  UINTN  Pass;
+  UINTN  N;
+
+  mSvcDtb   = Dtb;
+  mSvcPages = 0;
+  for (N = 0; N < SVC_NAMES; N++) {
+    mSvcStrCount[N] = 0;
+    mSvcPtrCount[N] = 0;
+  }
+
+  for (Pass = 0; Pass < 2; Pass++) {
+    UINT64  T0 = Dtb & 0x0000FFFFFFFFF000ULL;
+    UINTN   I0;
+    UINTN   I1;
+    UINTN   I2;
+    UINTN   I3;
+
+    if (!DramPa (T0)) {
+      return;
+    }
+
+    for (I0 = 0; I0 < 256; I0++) {                              // the user half
+      UINT64  D0 = ((volatile UINT64 *)(UINTN)T0)[I0];
+      UINT64  T1 = D0 & 0x0000FFFFFFFFF000ULL;
+
+      if (((D0 & 3) != 3) || !DramPa (T1)) {
+        continue;
+      }
+
+      for (I1 = 0; I1 < 512; I1++) {
+        UINT64  D1 = ((volatile UINT64 *)(UINTN)T1)[I1];
+        UINT64  T2 = D1 & 0x0000FFFFFFFFF000ULL;
+
+        if (((D1 & 3) != 3) || !DramPa (T2)) {
+          continue;
+        }
+
+        for (I2 = 0; I2 < 512; I2++) {
+          UINT64  D2 = ((volatile UINT64 *)(UINTN)T2)[I2];
+          UINT64  T3 = D2 & 0x0000FFFFFFFFF000ULL;
+
+          if (((D2 & 3) != 3) || !DramPa (T3)) {                  // 2 MiB blocks are not scanned
+            continue;
+          }
+
+          for (I3 = 0; I3 < 512; I3++) {
+            UINT64  D3 = ((volatile UINT64 *)(UINTN)T3)[I3];
+            UINT64  Pa = D3 & 0x0000FFFFFFFFF000ULL;
+
+            if (((D3 & 3) == 3) && DramPa (Pa)) {
+              SvcPage (Cpu, ((UINT64)I0 << 39) | ((UINT64)I1 << 30) | ((UINT64)I2 << 21) | ((UINT64)I3 << 12), Pa, Pass);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  Log (Cpu, "    svcrec: %d pages scanned; names found %d %d %d, pointers %d %d %d", (UINT64)(mSvcPages), (UINT64)mSvcStrCount[0],
+       (UINT64)mSvcStrCount[1], (UINT64)mSvcStrCount[2], (UINT64)mSvcPtrCount[0], (UINT64)mSvcPtrCount[1], (UINT64)mSvcPtrCount[2]);
+}
+
 STATIC
 VOID
 LogProcesses (
@@ -1113,6 +1769,9 @@ LogProcesses (
   STATIC UINT64   mSeenPid[160];                              // for the "gone" lines: pid and name of each dtb seen
   STATIC CHAR8    mSeenName[160][16];
   STATIC BOOLEAN  mGone[160];
+  STATIC UINTN    mHostDumps;
+  STATIC UINTN    mPeriodicCalls;
+  BOOLEAN         HostGone = FALSE;
   BOOLEAN         Present[160];
   UINTN           G;
 
@@ -1203,6 +1862,9 @@ LogProcesses (
         mSeenName[mSeenCount][15] = 0;
         Present[mSeenCount] = TRUE;
         mSeen[mSeenCount++] = Dtb;
+        if ((Name[0] == 's') && (Name[1] == 'e') && (Name[2] == 'r') && (Name[3] == 'v')) {
+          mServicesDtb = Dtb;
+        }
       }
 
       if (Periodic && Seen) {
@@ -1211,10 +1873,30 @@ LogProcesses (
     }
 
     Log (Cpu, "  pid %d (parent %d) %s, dtb %x", Pid, Parent, Name, Dtb);
+    if (((Name[0] == 's') && (Name[1] == 'i') && (Name[2] == 'h')) ||                 // sihost.exe, dwm.exe: trace
+        ((Name[0] == 'd') && (Name[1] == 'w') && (Name[2] == 'm'))) {                 // their file opens from now on
+      UINTN  T;
+
+      for (T = 0; T < 4; T++) {
+        if ((mTraceDtb[T] == 0) || (mTraceDtb[T] == (Dtb & 0x0000FFFFFFFFF000ULL))) {
+          mTraceDtb[T] = Dtb & 0x0000FFFFFFFFF000ULL;
+          mTraceEp[T]  = Entry - Links;
+          if (Name[0] == 's') {
+            mScDtb = Dtb & 0x0000FFFFFFFFF000ULL;
+          }
+
+          break;
+        }
+      }
+    }
+
     if (Pid > 4) {
       LogCommandLine (Cpu, Entry - Links, Dtb);
       if ((Why[0] == 'p') && (Name[0] == 's') && ((Name[1] == 'v') || (Name[1] == 'e'))) {   // planned reset: svchost, services
         LogModules (Cpu, Entry - Links, Dtb);
+        if (Name[1] == 'e') {                                 // services.exe
+          LogServiceRecords (Cpu, Dtb);
+        }
       }
     }
 NextProcess:
@@ -1235,6 +1917,28 @@ NextProcess:
       if (!Present[G] && !mGone[G]) {
         mGone[G] = TRUE;
         Log (Cpu, "  gone (%s): pid %d %s, dtb %x", Why, mSeenPid[G], mSeenName[G], mSeen[G]);
+        if ((mSeenName[G][0] == 's') && (mSeenName[G][1] == 'v')) {
+          HostGone = TRUE;
+        }
+      }
+    }
+
+    // a service host exited: the service records say which service stopped and with what exit code
+    if (Periodic) {
+      mPeriodicCalls++;
+      if ((mPeriodicCalls == 11) || (mPeriodicCalls == 20)) {     // and twice on the clock: a service can fail in a host that lives
+        HostGone = TRUE;
+      }
+    }
+
+    if (HostGone && (mHostDumps < 4)) {
+      for (G = 0; G < mSeenCount; G++) {
+        if (!mGone[G] && (mSeenName[G][0] == 's') && (mSeenName[G][1] == 'e') && (mSeenName[G][2] == 'r')) {
+          mHostDumps++;
+          mServicesDtb = mSeen[G];
+          LogServiceRecords (Cpu, mSeen[G]);
+          break;
+        }
       }
     }
   }
@@ -1436,6 +2140,16 @@ CheckBugCheck (
 
   Log (Cpu, "ufs accesses: %d in all", mUfsTotal);
   Log (Cpu, "BUGCHECK %x (%x, %x, %x, %x)", Data[0], Data[1], Data[2], Data[3], Data[4]);
+  if (Data[0] == 0xEF) {                                        // CRITICAL_PROCESS_DIED: parameter 1 is the EPROCESS
+    CHAR8   Died[16];
+    UINT64  DiedPid = 0;
+
+    GuestRead64 (Data[1] + 0x6B0, &DiedPid);
+    if (EpName (Data[1], Died)) {
+      Log (Cpu, "  critical process that died: pid %d %s, exit status %x", DiedPid, Died,
+           (UINT64)G32 (Data[1] + 0x5C4));                      // PsGetProcessExitStatus: EPROCESS+0x5C4
+    }
+  }
   Log (Cpu, "image validation reasons: nt+29b4e8 %x nt+29b4c0 %x", G32 (mNtBase + 0x29B4E8), G32 (mNtBase + 0x29B4C0));
   {                                                           // parameters 2 and 3 as wide strings (0x5A: names)
     UINTN   P;
@@ -1608,6 +2322,93 @@ StackTrace (
   }
 }
 
+// ETW events of one provider, straight from RAM (the trace buffers): every EVENT_HEADER (0x50 bytes: Size +0,
+// TimeStamp +0x10, ProviderId +0x18, descriptor Id +0x28) with that provider, and its payload read as a UTF-16 string
+// followed by a 32-bit code (AccountProvSvc's failure events: "Function->Step", HRESULT). For a service that fails
+// and restarts Windows before any trace file is flushed.
+#define ETW_PROVIDER_LO  0x4ED140F99000D609ULL                 // {9000d609-40f9-4ed1-b6e4-07a1521446e8} AccountProvSvc
+#define ETW_PROVIDER_HI  0xE8461452A107E4B6ULL
+
+STATIC
+VOID
+LogEtwRange (
+  UINTN   Cpu,
+  UINT64  From,
+  UINT64  To,
+  UINTN   *Hits
+  )
+{
+  UINT64  Pa;
+
+  Log (Cpu, "etw: scanning %x..%x", From, To);
+  for (Pa = From + 0x18; Pa < To - 0x200; Pa += 8) {
+    volatile UINT8  *B;
+    CHAR8           Text[80];
+    UINTN           N;
+    UINT32          Size;
+    UINT32          Code;
+
+    if ((*(volatile UINT64 *)(UINTN)Pa != ETW_PROVIDER_LO) || (*(volatile UINT64 *)(UINTN)(Pa + 8) != ETW_PROVIDER_HI)) {
+      continue;
+    }
+
+    B    = (volatile UINT8 *)(UINTN)(Pa - 0x18);
+    Size = B[0] | ((UINT32)B[1] << 8);
+    if ((Size < 0x50) || (Size > 0x400)) {                    // the GUID somewhere else: the DLL's copy, ETW's registration
+      STATIC UINT32  mRaw;
+
+      if (mRaw++ < 12) {
+        volatile UINT64  *W = (volatile UINT64 *)(UINTN)(Pa - 0x20);
+
+        Log (Cpu, "  etw guid at %x: before %x %x %x %x, after %x %x %x %x %x %x", Pa, W[0], W[1], W[2], W[3], W[6], W[7],
+             W[8], W[9], W[10], W[11]);
+      }
+
+      continue;
+    }
+
+    for (N = 0; (N < sizeof (Text) - 1) && (0x50 + 2 * N + 1 < Size); N++) {
+      UINT8  C = B[0x50 + 2 * N];
+
+      if ((C == 0) && (B[0x51 + 2 * N] == 0)) {
+        break;
+      }
+
+      Text[N] = ((C >= 0x20) && (C < 0x7F) && (B[0x51 + 2 * N] == 0)) ? (CHAR8)C : '?';
+    }
+
+    Text[N] = 0;
+    Code    = 0;
+    if (0x50 + 2 * N + 6 <= Size) {
+      volatile UINT8  *C = B + 0x50 + 2 * N + 2;
+
+      Code = C[0] | ((UINT32)C[1] << 8) | ((UINT32)C[2] << 16) | ((UINT32)C[3] << 24);
+    }
+
+    Log (Cpu, "  etw %x: id %d size %x time %x: %s code %x", Pa - 0x18, (UINT64)(B[0x28] | ((UINT32)B[0x29] << 8)),
+         (UINT64)Size, *(volatile UINT64 *)(UINTN)(Pa - 8), Text, (UINT64)Code);
+    if (++*Hits >= 96) {
+      return;
+    }
+  }
+}
+
+STATIC
+VOID
+LogEtw (
+  UINTN  Cpu
+  )
+{
+  UINTN  Hits = 0;
+
+  LogEtwRange (Cpu, 0x880000000ULL, 0xA00000000ULL, &Hits);  // what Woa64MemoryMapLib gives the OS: the upper banks
+  if (Hits < 96) {
+    LogEtwRange (Cpu, 0xC4440000ULL, 0xD8000000ULL, &Hits);  // and the DXE heap gap of the first bank
+  }
+
+  Log (Cpu, "etw: %d events", (UINT64)Hits);
+}
+
 STATIC
 VOID
 HandleSmc (
@@ -1674,7 +2475,86 @@ HandleSmc (
   Woa64El2Smc (F);
   if ((Fid != 0x84000004) && (Fid != 0xC4000004)) {         // AFFINITY_INFO polls: not logged
     Log (Cpu, "smc %x(%x, %x, %x) = %x from %x", (UINT64)Fid, A1, A2, A3, F->X[0], F->Elr);
+    if ((Fid == 0x8400000A) && (A1 == 0xC4000012) && mOsRunning && (mServicesDtb != 0)) {
+      // the HAL asks for SYSTEM_RESET2 right before it resets: Windows is restarting on its own, and the service
+      // records say which service made it (a failure action)
+      STATIC BOOLEAN  mResetDumped;
+
+      if (!mResetDumped) {
+        mResetDumped = TRUE;
+        Log (Cpu, "Windows is restarting: service records");
+        LogServiceRecords (Cpu, mServicesDtb);
+        mSvcAll = TRUE;
+        LogServiceRecords (Cpu, mServicesDtb);
+        mSvcAll = FALSE;
+        LogEtw (Cpu);
+      }
+    }
   }
+}
+
+// The first service's SERVICE_STATUS, sampled at every idle entry of every CPU: each change of state, exit code or
+// checkpoint is logged (a service that reports START_PENDING with a growing checkpoint tells how far it got before
+// it failed). The record is searched for once services.exe has been up for a second, again every 300 ms until found.
+STATIC
+VOID
+SvcWatch (
+  UINTN   Cpu,
+  UINT64  Now
+  )
+{
+  STATIC volatile UINT32  mBusy;
+  STATIC UINT64           mFirst;
+  STATIC UINT64           mLastScan;
+  STATIC UINT32           mScans;
+  STATIC UINT64           mLast[3];
+  STATIC UINT32           mLogged;
+  UINT64                  D[3];
+  UINTN                   I;
+
+  if (!mOsRunning || (mServicesDtb == 0) || (mLogged >= 80)) {
+    return;
+  }
+
+  if (mWatchRec == 0) {
+    if (mFirst == 0) {
+      mFirst = Now;
+    }
+
+    if ((Now - mFirst < CNT_FREQ) || (Now - mLastScan < CNT_FREQ * 3 / 10) || (mScans >= 30) ||
+        __sync_lock_test_and_set (&mBusy, 1)) {
+      return;
+    }
+
+    mLastScan = Now;
+    mScans++;
+    LogServiceRecords (Cpu, mServicesDtb);
+    __sync_lock_release (&mBusy);
+    return;
+  }
+
+  for (I = 0; I < 3; I++) {
+    if (!SpaceRead64 (mWatchDtb, mWatchRec + 0x48 + I * 8, &D[I])) {
+      return;
+    }
+  }
+
+  if ((D[0] == mLast[0]) && (D[1] == mLast[1]) && (D[2] == mLast[2])) {
+    return;
+  }
+
+  if (__sync_lock_test_and_set (&mBusy, 1)) {
+    return;
+  }
+
+  mLast[0] = D[0];
+  mLast[1] = D[1];
+  mLast[2] = D[2];
+  mWatchState = (UINT32)(D[0] >> 32);
+  mLogged++;
+  Log (Cpu, "svc %s: state %d exit %x specific %x checkpoint %d", mSvcName[0], D[0] >> 32, D[1] >> 32,
+       D[2] & 0xFFFFFFFF, D[2] >> 32);
+  __sync_lock_release (&mBusy);
 }
 
 STATIC
@@ -1706,9 +2586,12 @@ HandleWfi (
     }
   }
 
+  SvcWatch (Cpu, Now);
   if (mOsRunning && (Now - Me->LastSample >= 10 * CNT_FREQ)) {
     Me->LastSample = Now;
-    Log (Cpu, "wfi #%d at %x (lr %x)", Me->Wfi, F->Elr, F->X[30]);
+    if (MMU_VERBOSE) {
+      Log (Cpu, "wfi #%d at %x (lr %x)", Me->Wfi, F->Elr, F->X[30]);
+    }
   }
 
   // process snapshots once a second over the first 12 s of OS time: session setup (smss children, csrss, winlogon)
@@ -1772,6 +2655,12 @@ HandleWfi (
          Me->Wfi, mWdtWindows ? "fed by Windows" : "fed by the monitor");
     LogProcesses (Cpu, "planned reset");
     LogSvc (Cpu);
+    if (mServicesDtb != 0) {
+      mSvcAll = TRUE;
+      LogServiceRecords (Cpu, mServicesDtb);
+      mSvcAll = FALSE;
+    }
+
     {                                                       // which drivers the kernel loaded (PsLoadedModuleList)
       UINT64  Head = mNtBase + NT_MODULELIST_RVA;
       UINT64  Entry;
@@ -2019,6 +2908,14 @@ HandleMsr (
     St->Reads++;
     if (Key == 0x30520) {
       NoteSvc (Value);
+      if ((((Value >> 26) & 0x3F) == 0x15) && ((READ_SYSREG (spsr_el1) & 0xF) == 0)) {
+        LogUserSyscall (Cpu, F, Value & 0xFFFF);
+      }
+
+      if ((((Value >> 26) & 0x3F) == 0x15) && ((READ_SYSREG (spsr_el1) & 0xF) == 0) &&
+          (((Value & 0xFFFF) == 0x155) || ((Value & 0xFFFF) == 0x2C) || ((Value & 0xFFFF) == 0x156))) {
+        LogUserStack (Cpu, F, Value & 0xFFFF);              // NtRaiseException, NtTerminateProcess, NtRaiseHardError
+      }
     }
 
     CheckBugCheck (Cpu);
@@ -2055,9 +2952,13 @@ HandleMsr (
   __asm__ volatile ("isb" : : : "memory");
   if (Me->Tvm < Budget) {
     if (Name != NULL) {
-      Log (Cpu, "msr %s, %x at %x", Name, Value, F->Elr);
+      if (MMU_VERBOSE) {
+        Log (Cpu, "msr %s, %x at %x", Name, Value, F->Elr);
+      }
     } else {
-      Log (Cpu, "msr <sysreg %x>, %x at %x (not emulated)", (UINT64)Key, Value, F->Elr);
+      if (MMU_VERBOSE) {
+        Log (Cpu, "msr <sysreg %x>, %x at %x (not emulated)", (UINT64)Key, Value, F->Elr);
+      }
     }
   }
 
@@ -2190,6 +3091,75 @@ UfsShadowComplete (
   UINT32  Slot
   );
 
+// Which partitions the OS reads and writes: every SCSI READ/WRITE on LUN 0 from IO_WATCH_LBA on is logged (akita:
+// EFIESP at 31064832 and DPP behind it: small partitions whose mounting is otherwise invisible), the rest is counted.
+#define IO_WATCH_LBA     31064832ULL
+#define IO_WATCH_BUDGET  300
+
+STATIC UINT32  mIoWatched;
+STATIC UINT64  mIoBelow;
+
+STATIC
+VOID
+UfsIoWatch (
+  UINTN   Cpu,
+  UINT64  Utrd
+  )
+{
+  UINT64  Ucd = ((UINT64)UfsReadDma32 (Utrd + 20) << 32) | (UfsReadDma32 (Utrd + 16) & ~0x7FULL);
+  UINT64  Lba = 0;
+  UINT32  Blocks = 0;
+  UINT8   Op;
+  UINTN   I;
+
+  SvcWatch (Cpu, READ_SYSREG (cntpct_el0));                  // every storage request is a sample point too
+  if (!mOsRunning || !UfsDramPa (Ucd) || ((UfsReadDma8 (Ucd) & 0x3F) != 0x01)) {
+    return;
+  }
+
+  if (mWatchState == 2) {                                    // while the watched service starts: every command
+    STATIC UINT32  mStartIo;
+    CHAR8          Hex[3 * 16 + 1];
+
+    if (mStartIo++ < 500) {
+      Log (Cpu, "io (service starting) lun %x cdb %s", (UINT64)UfsReadDma8 (Ucd + 2), UfsHex (Hex, Ucd + 16, 16));
+    }
+  }
+
+  if (UfsReadDma8 (Ucd + 2) != 0) {
+    return;
+  }
+
+  Op = UfsReadDma8 (Ucd + 16);
+  if ((Op == 0x28) || (Op == 0x2A)) {                        // READ(10), WRITE(10)
+    for (I = 0; I < 4; I++) {
+      Lba = (Lba << 8) | UfsReadDma8 (Ucd + 18 + I);
+    }
+
+    Blocks = ((UINT32)UfsReadDma8 (Ucd + 23) << 8) | UfsReadDma8 (Ucd + 24);
+  } else if ((Op == 0x88) || (Op == 0x8A)) {                 // READ(16), WRITE(16)
+    for (I = 0; I < 8; I++) {
+      Lba = (Lba << 8) | UfsReadDma8 (Ucd + 18 + I);
+    }
+
+    for (I = 0; I < 4; I++) {
+      Blocks = (Blocks << 8) | UfsReadDma8 (Ucd + 26 + I);
+    }
+  } else {
+    return;
+  }
+
+  if (Lba < IO_WATCH_LBA) {
+    mIoBelow++;
+    return;
+  }
+
+  if (mIoWatched++ < IO_WATCH_BUDGET) {
+    Log (Cpu, "io %c lba %d blocks %d (EFIESP+%d; %d requests below)", (UINT64)((Op & 2) ? 'W' : 'R'), Lba,
+         (UINT64)Blocks, Lba - IO_WATCH_LBA, mIoBelow);
+  }
+}
+
 STATIC
 VOID
 UfsDecodeRequest (
@@ -2211,6 +3181,7 @@ UfsDecodeRequest (
 
   mUfsSlotUtrd[Slot] = Utrd;
   mUfsPending |= 1u << Slot;
+  UfsIoWatch (Cpu, Utrd);
   if (mUfsDecoded >= UFS_DECODE_BUDGET) {
     return;
   }
@@ -2237,11 +3208,13 @@ UfsDecodeRequest (
   }
 
   if (Type == 0x01) {
-    Log (Cpu, "ufs req slot %d: SCSI lun %x flags %x exp %x cdb %s | dd %x prdt %d entries, %x bytes, largest %x",
-         (UINT64)Slot, (UINT64)UfsReadDma8 (Ucd + 2), (UINT64)UfsReadDma8 (Ucd + 1),
-         ((UINT64)UfsReadDma8 (Ucd + 12) << 24) | ((UINT64)UfsReadDma8 (Ucd + 13) << 16) |
-         ((UINT64)UfsReadDma8 (Ucd + 14) << 8) | UfsReadDma8 (Ucd + 15),
-         UfsHex (Hex, Ucd + 16, 16), (UINT64)((Dw0 >> 25) & 3), (UINT64)Entries, (UINT64)Total, (UINT64)MaxDbc);
+    if (UFS_VERBOSE) {
+      Log (Cpu, "ufs req slot %d: SCSI lun %x flags %x exp %x cdb %s | dd %x prdt %d entries, %x bytes, largest %x",
+           (UINT64)Slot, (UINT64)UfsReadDma8 (Ucd + 2), (UINT64)UfsReadDma8 (Ucd + 1),
+           ((UINT64)UfsReadDma8 (Ucd + 12) << 24) | ((UINT64)UfsReadDma8 (Ucd + 13) << 16) |
+           ((UINT64)UfsReadDma8 (Ucd + 14) << 8) | UfsReadDma8 (Ucd + 15),
+           UfsHex (Hex, Ucd + 16, 16), (UINT64)((Dw0 >> 25) & 3), (UINT64)Entries, (UINT64)Total, (UINT64)MaxDbc);
+    }
   } else {
     UINT32  Dw6 = UfsReadDma32 (Utrd + 24);
 
@@ -2253,12 +3226,18 @@ UfsDecodeRequest (
       Log (Cpu, "ufs req slot %d: response length %x dwords (offset %x) widened to 80", (UINT64)Slot,
            (UINT64)(Dw6 & 0xFFFF), (UINT64)(Dw6 >> 16));
     } else {
-      Log (Cpu, "ufs req slot %d: dw6 %x dw7 %x", (UINT64)Slot, (UINT64)Dw6, (UINT64)Dw7);
+      if (UFS_VERBOSE) {
+        Log (Cpu, "ufs req slot %d: dw6 %x dw7 %x", (UINT64)Slot, (UINT64)Dw6, (UINT64)Dw7);
+      }
     }
 
-    Log (Cpu, "ufs req slot %d: upiu %x: %s | prdt %d", (UINT64)Slot, (UINT64)Type, UfsHex (Hex, Ucd, 16),
-         (UINT64)Entries);
-    Log (Cpu, "ufs req slot %d:   +16: %s", (UINT64)Slot, UfsHex (Hex, Ucd + 16, 16));
+    if (UFS_VERBOSE) {
+      Log (Cpu, "ufs req slot %d: upiu %x: %s | prdt %d", (UINT64)Slot, (UINT64)Type, UfsHex (Hex, Ucd, 16),
+           (UINT64)Entries);
+    }
+    if (UFS_VERBOSE) {
+      Log (Cpu, "ufs req slot %d:   +16: %s", (UINT64)Slot, UfsHex (Hex, Ucd + 16, 16));
+    }
   }
 }
 
@@ -2294,6 +3273,10 @@ UfsDecodeCompletion (
   }
 
   Type = UfsReadDma8 (Rsp) & 0x3F;
+  if (!UFS_VERBOSE && ((UfsReadDma32 (Utrd + 8) & 0xFF) == 0) && ((Type != 0x21) || (UfsReadDma8 (Rsp + 7) == 0))) {
+    return;                                                  // OCS success, status GOOD
+  }
+
   Log (Cpu, "ufs done slot %d: ocs %x rsp %s", (UINT64)Slot, (UINT64)(UfsReadDma32 (Utrd + 8) & 0xFF),
        UfsHex (Hex, Rsp, 16));
   if (Type == 0x21) {                                       // RESPONSE: sense data when the status is not GOOD
@@ -2495,9 +3478,11 @@ UfsShadowRequest (
 
       mBounceCount++;
       if ((Total >= 0x1000) ? (mBounceBigLogged++ < 40) : (mBounceLogged++ < 20)) {
-        Log (Cpu, "ufs bounce slot %d: %s %x bytes, %d entries (first %x len %x) -> %d pages", (UINT64)Slot,
-             (Bounce == 1) ? "read" : "write", Total, (UINT64)Entries, (UINT64)UfsReadDma32 (Prdt),
-             (UINT64)(UfsReadDma32 (Prdt + 12) & 0x3FFFF) + 1, (UINT64)Count);
+        if (UFS_VERBOSE) {
+          Log (Cpu, "ufs bounce slot %d: %s %x bytes, %d entries (first %x len %x) -> %d pages", (UINT64)Slot,
+               (Bounce == 1) ? "read" : "write", Total, (UINT64)Entries, (UINT64)UfsReadDma32 (Prdt),
+               (UINT64)(UfsReadDma32 (Prdt + 12) & 0x3FFFF) + 1, (UINT64)Count);
+        }
       }
 
       Split   = TRUE;
@@ -2567,8 +3552,10 @@ UfsShadowRequest (
   *(volatile UINT32 *)(UINTN)(Utrd + 28) = ((SHADOW_PRDT / 4) << 16) | Count;
   UfsCleanRange (Utrd, 32);
   if (mShadowLogged++ < 30) {
-    Log (Cpu, "ufs shadow slot %d: %d entries -> %d pieces (descriptor %x -> %x)", (UINT64)Slot, (UINT64)Entries,
-         (UINT64)Count, Ucd, ShadowPa);
+    if (UFS_VERBOSE) {
+      Log (Cpu, "ufs shadow slot %d: %d entries -> %d pieces (descriptor %x -> %x)", (UINT64)Slot, (UINT64)Entries,
+           (UINT64)Count, Ucd, ShadowPa);
+    }
   }
 }
 
@@ -2629,8 +3616,10 @@ UfsShadowComplete (
   UfsCleanRange (Sh->Utrd, 32);
   if (mShadowLogged < 30) {
     mShadowLogged++;
-    Log (Cpu, "ufs shadow slot %d: done, ocs %x, response %x", (UINT64)Slot, (UINT64)(UfsReadDma32 (Sh->Utrd + 8) & 0xFF),
-         (UINT64)UfsReadDma32 (Rsp));
+    if (UFS_VERBOSE) {
+      Log (Cpu, "ufs shadow slot %d: done, ocs %x, response %x", (UINT64)Slot, (UINT64)(UfsReadDma32 (Sh->Utrd + 8) & 0xFF),
+           (UINT64)UfsReadDma32 (Rsp));
+    }
   }
 }
 
@@ -2680,8 +3669,10 @@ UfsSetNexus (
 
     if (mNexusLogged < 40) {
       mNexusLogged++;
-      Log (Cpu, "ufs virt: slot %d upiu type %x (ucd %x): nexus %s", (UINT64)Slot, (UINT64)Type, Ucd,
-           (Type == 0x01) ? "scsi" : "not scsi");
+      if (UFS_VERBOSE) {
+        Log (Cpu, "ufs virt: slot %d upiu type %x (ucd %x): nexus %s", (UINT64)Slot, (UINT64)Type, Ucd,
+             (Type == 0x01) ? "scsi" : "not scsi");
+      }
     }
   }
 
@@ -2798,7 +3789,7 @@ UfsFlushRepeat (
 {
   UFS_LAST  *L = &mUfsLast[Cpu];
 
-  if (L->Repeat != 0) {
+  if ((L->Repeat != 0) && (UFS_LOG_BUDGET != 0)) {
     Log (Cpu, "ufs   ... same %c %x = %x repeated %d times", (UINT64)(L->Write ? 'W' : 'R'), L->Ipa, L->Value,
          (UINT64)L->Repeat);
     L->Repeat = 0;
@@ -3025,7 +4016,48 @@ Woa64El2Sync (
       break;
 
     case 0x30:                                              // breakpoint from EL1: RtlpExecuteHandlerForException entered
-      if (F->Elr == mBp1Va) {                               // KeBugCheckEx entered: who calls it
+      if (F->Elr == mBp4Va) {                               // IoCreateDevice: the device's name and who creates it
+        STATIC UINT32  mDevs;
+
+        if (mDevs < 300) {
+          CHAR8  Name[100];
+
+          mDevs++;
+          Name[0] = 0;
+          if (F->X[2] != 0) {
+            GuestUnicode (F->X[2], Name, sizeof (Name));
+          }
+
+          if ((Name[0] != 0) && (Name[8] != 'H')) {            // not the unnamed ones, not \Device\HarddiskVolumeN
+            Log (Cpu, "IoCreateDevice %s", Name);
+          } else {
+            mDevs--;
+          }
+        }
+      } else if (F->Elr == mBp5Va) {                        // PsSetCreateProcessNotifyRoutineEx: its return is next
+        Log (Cpu, "PsSetCreateProcessNotifyRoutineEx (%x, %x)", F->X[0], F->X[1]);
+        LogAddr (Cpu, "  from", F->X[30]);
+        mBp5Ret[Cpu] = F->X[30];
+        __asm__ volatile ("msr dbgbvr5_el1, %0" : : "r" (F->X[30]));
+      } else if ((mBp5Ret[Cpu] != 0) && (F->Elr == mBp5Ret[Cpu])) {
+        Log (Cpu, "PsSetCreateProcessNotifyRoutineEx returned %x", F->X[0]);
+        mBp5Ret[Cpu] = 0;
+        __asm__ volatile ("msr dbgbvr5_el1, %0" : : "r" (mBp5Va));
+      } else if ((F->Elr == mBp2Va) || (F->Elr == mBp3Va)) { // a file or device is being opened
+        STATIC UINT32  mOpens;
+
+        UINT64         Space = READ_SYSREG (ttbr0_el1) & 0x0000FFFFFFFFF000ULL;
+
+        if (((mWatchState == 2) || (Space == mTraceDtb[0]) || (Space == mTraceDtb[1]) || (Space == mTraceDtb[2]) ||
+             (Space == mTraceDtb[3])) && (mOpens < OPEN_LOG_BUDGET)) {
+          CHAR8  Name[150];
+
+          mOpens++;
+          GuestUnicode (G64 (F->X[2] + 0x10), Name, sizeof (Name));
+          Log (Cpu, "open%c %s | root %x access %x space %x", (UINT64)((F->Elr == mBp2Va) ? 'C' : 'O'), Name,
+               G64 (F->X[2] + 8), F->X[1], READ_SYSREG (ttbr0_el1) & 0x0000FFFFFFFFF000ULL);
+        }
+      } else if (F->Elr == mBp1Va) {                        // KeBugCheckEx entered: who calls it
         UINT64  Sp = READ_SYSREG (sp_el0);                  // Windows' kernel runs on SP_EL0 (EL1t)
         UINT64  Fp = F->X[29];
         UINTN   I;
@@ -3067,7 +4099,7 @@ Woa64El2Sync (
         }
       }
 
-      __asm__ volatile ("msr dbgbcr0_el1, xzr\n msr dbgbcr1_el1, xzr" : : : "memory");     // step over it, then re-arm (EC 0x32)
+      __asm__ volatile ("msr dbgbcr0_el1, xzr\n msr dbgbcr1_el1, xzr\n msr dbgbcr2_el1, xzr\n msr dbgbcr3_el1, xzr\n msr dbgbcr4_el1, xzr\n msr dbgbcr5_el1, xzr" : : : "memory");   // step over it, then re-arm (EC 0x32)
       {
         UINT64  Mdscr;
 
@@ -3099,8 +4131,8 @@ Woa64El2Sync (
         __asm__ volatile ("msr mdscr_el1, %0" : : "r" (Mdscr & ~1ULL));
       }
       F->Spsr &= ~(1ULL << 21);
-      if (mExcLogged < EXC_LOG_BUDGET) {
-        __asm__ volatile ("msr dbgbcr0_el1, %0\n msr dbgbcr1_el1, %0\n isb" : : "r" (BCR_ON) : "memory");
+      if (TRUE) {                                           // the other breakpoints outlive the exception log budget
+        __asm__ volatile ("msr dbgbcr0_el1, %0\n msr dbgbcr1_el1, %0\n msr dbgbcr2_el1, %0\n msr dbgbcr3_el1, %0\n msr dbgbcr4_el1, %0\n msr dbgbcr5_el1, %0\n isb" : : "r" (BCR_ON) : "memory");
       } else {
         BpDisarm (Cpu);
       }

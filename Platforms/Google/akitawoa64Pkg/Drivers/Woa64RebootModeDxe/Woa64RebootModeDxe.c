@@ -305,6 +305,18 @@ OnExitBootServices (
   )
 {
   mBootServicesGone = TRUE;
+
+  // This is boot services code: the OS reclaims it, and SetVirtualAddressMap does not convert pointers into it. The
+  // wrappers must be out of the runtime services table before the OS gets it, or its ResetSystem, GetVariable and
+  // SetVariable calls go nowhere (Windows' restart then ends in the HAL's breakpoint, bugcheck 0x7E).
+  gRT->ResetSystem = mOriginalResetSystem;
+  if (mOriginalGetVariable != NULL) {
+    gRT->GetVariable = mOriginalGetVariable;
+    gRT->SetVariable = mOriginalSetVariable;
+  }
+
+  gRT->Hdr.CRC32 = 0;
+  gBS->CalculateCrc32 (gRT, gRT->Hdr.HeaderSize, &gRT->Hdr.CRC32);
 }
 
 EFI_STATUS
