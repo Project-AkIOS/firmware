@@ -678,7 +678,8 @@ STATIC UINT32           mWatchState;           // the watched service's last sam
 STATIC UINT64           mBp4Va;                // breakpoint 4: IoCreateDevice (which drivers' DriverEntry got that far)
 STATIC UINT64           mBp5Va;                // breakpoint 5: PsSetCreateProcessNotifyRoutineEx, then its return
 STATIC UINT64           mBp5Ret[NCPU];
-STATIC UINT64           mScDtb;                // sihost.exe: its system calls are logged (LogUserSyscall)
+STATIC UINT64           mScDtb;                // svchost -k WPNetwork (the newest): its system calls are logged
+STATIC UINT32           mCalls;                // .. so many so far (LogUserSyscall)
 STATIC UINT64           mTraceEp[4];           // their EPROCESS
 STATIC UINT64           mTraceDtb[4];          // processes whose file opens are logged (TRACE_PROCESS names)
 STATIC UINT64           mBp1Va;                // breakpoint 1: nt FUN_1404a0b18 (image load config check)
@@ -1024,6 +1025,11 @@ LogCommandLine (
 
   Line[I] = 0;
   Log (Cpu, "      cmd: %s", Line);
+  if ((I > 12) && (Line[I - 12] == '-') && (Line[I - 11] == 'k') && (Line[I - 9] == 'W') && (Line[I - 8] == 'P') &&
+      (Line[I - 7] == 'N') && (Line[I - 1] == 'k')) {
+    mScDtb = Dtb & 0x0000FFFFFFFFF000ULL;                           // "-k WPNetwork": InputService's host
+    mCalls = 0;
+  }
 }
 
 // a user string (UNICODE_STRING at Us) of another process into Out (ASCII, '?' for the rest)
@@ -1157,8 +1163,8 @@ LogModuleBases (
   }
 }
 
-// the system calls of one process, with the object names of those that open something by name; from the moment
-// it looks for ExecModelClient.dll
+// the system calls of one process that open or query something by name, with the name, and how it ends
+// (oobe.exe, the newest one: the shell starts it three times)
 STATIC
 VOID
 LogUserSyscall (
@@ -1167,7 +1173,6 @@ LogUserSyscall (
   UINT64       Num
   )
 {
-  STATIC UINT32   mCalls;
   STATIC BOOLEAN  mArmed;
   UINT64          Dtb = READ_SYSREG (ttbr0_el1) & 0x0000FFFFFFFFF000ULL;
   UINT64          Oa  = 0;
@@ -1178,8 +1183,9 @@ LogUserSyscall (
 
   STATIC UINT64   mLast[NCPU][3];
   STATIC UINT32   mStrings;
+  STATIC UINT32   mRaw;                                             // unnamed calls still to log (after a marker)
 
-  if ((mScDtb == 0) || (Dtb != mScDtb) || (mCalls >= 4500)) {
+  if ((mScDtb == 0) || (Dtb != mScDtb) || (mCalls >= 1500)) {
     return;
   }
 
@@ -1223,14 +1229,12 @@ LogUserSyscall (
 
   if (!mArmed) {
     for (I = 0; (Name[I] != 0) && (Name[I + 9] != 0); I++) {
-      if ((Name[I] == 'E') && (Name[I + 1] == 'x') && (Name[I + 4] == 'M') && (Name[I + 9] == 'C')) {
-        mArmed = TRUE;                                              // ExecModelClient
+      if ((Name[I] == 'C') && (Name[I + 1] == 'l') && (Name[I + 4] == 'b') && (Name[I + 9] == 'S')) {
+        mArmed = TRUE;                                              // ClipboardServer
       }
     }
 
-    if (!mArmed) {
-      return;
-    }
+    mArmed = TRUE;
   }
 
   if ((Num == 0x37) && (Name[0] == 'D') && (Name[1] == 'B') && (Name[2] == 'W')) {
@@ -1295,13 +1299,49 @@ LogUserSyscall (
     return;
   }
 
-  if ((Num == 0xF) || (Num == 0x17) || (Num == 0x50) || (Num == 0x16)) {   // NtClose, NtQueryValueKey, ...: too many
+  if ((Num == 0x2C) || (Num == 0x53)) {                             // NtTerminateProcess, NtTerminateThread
+    Log (Cpu, "sc end %x: handle %x status %x lr %x", Num, F->X[0], F->X[1], F->X[30]);
     return;
+  }
+
+  if ((mRaw != 0) && ((Name[0] == 0) || (Num == 0x17))) {           // what follows the marker, whatever it is
+    mRaw--;
+    Log (Cpu, "sc %x: %x %x %x %x %s lr %x", Num, F->X[0], F->X[1], F->X[2], F->X[3], Name, F->X[30]);
+    return;
+  }
+
+  if ((Name[0] == 0) || (Num == 0x17)) {                            // only what names something; no value reads
+    return;
+  }
+
+  for (I = 0; Name[I + 6] != 0; I++) {                              // marker: ..SirepSvc\\Parameters\\Setup
+    if ((Name[I] == 's') && (Name[I + 1] == '\\') && (Name[I + 2] == 'S') && (Name[I + 3] == 'e') &&
+        (Name[I + 4] == 't') && (Name[I + 5] == 'u') && (Name[I + 6] == 'p') && (Name[I + 7] == 0)) {
+      mRaw = 120;
+    }
+  }
+
+  for (I = 0; Name[I + 4] != 0; I++) {                              // the input locales, one key each
+    if ((Name[I] == '\\') && (Name[I + 1] == 'l') && (Name[I + 2] == 'o') && (Name[I + 3] == 'c') && (Name[I + 4] == '_')) {
+      return;
+    }
+  }
+
+  for (I = 0; Name[I + 7] != 0; I++) {                              // COM's class lookups: too many
+    if ((Name[I] == 'C') && (Name[I + 1] == 'l') && (Name[I + 2] == 'a') && (Name[I + 3] == 's') &&
+        (Name[I + 4] == 's') && (Name[I + 5] == 'e') && (Name[I + 6] == 's')) {
+      return;
+    }
+  }
+
+  if (((Name[0] == 'C') && (Name[1] == 'L') && (Name[2] == 'S')) || ((Name[0] == 'I') && (Name[1] == 'n')) ||
+      ((Name[0] == 'T') && (Name[1] == 'r') && (Name[2] == 'e')) || ((Name[0] == 'P') && (Name[1] == 'r') && (Name[2] == 'o'))) {
+    return;                                                         // CLSID\.., Interface\.., InprocServer32, TreatAs, ProxyStub..
   }
 
   mCalls++;
   if ((Oa != 0) || (Us != 0)) {
-    Log (Cpu, "scn %x root %x %s | lr %x", Num, Root & 0xFFFFFFFF, Name, F->X[30]);
+    Log (Cpu, "scn %x root %x %s | acc %x lr %x", Num, Root & 0xFFFFFFFF, Name, F->X[1], F->X[30]);
   } else {
     Log (Cpu, "sc %x: %x %x %x %x lr %x", Num, F->X[0], F->X[1], F->X[2], F->X[3], F->X[30]);
   }
@@ -1874,14 +1914,15 @@ LogProcesses (
 
     Log (Cpu, "  pid %d (parent %d) %s, dtb %x", Pid, Parent, Name, Dtb);
     if (((Name[0] == 's') && (Name[1] == 'i') && (Name[2] == 'h')) ||                 // sihost.exe, dwm.exe: trace
-        ((Name[0] == 'd') && (Name[1] == 'w') && (Name[2] == 'm'))) {                 // their file opens from now on
+        ((Name[0] == 'd') && (Name[1] == 'w') && (Name[2] == 'm')) ||
+        ((Name[0] == 'o') && (Name[1] == 'o') && (Name[2] == 'b'))) {                 // their file opens from now on
       UINTN  T;
 
       for (T = 0; T < 4; T++) {
         if ((mTraceDtb[T] == 0) || (mTraceDtb[T] == (Dtb & 0x0000FFFFFFFFF000ULL))) {
           mTraceDtb[T] = Dtb & 0x0000FFFFFFFFF000ULL;
           mTraceEp[T]  = Entry - Links;
-          if (Name[0] == 's') {
+          if (Name[0] == '#') {
             mScDtb = Dtb & 0x0000FFFFFFFFF000ULL;
           }
 
