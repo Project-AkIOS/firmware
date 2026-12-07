@@ -78,17 +78,18 @@ typedef struct {
   UINT32    Old[5], New[5];
   UINT32    Pid;
   BOOLEAN   Shadow;                 // PatchGuard checks the kernel's memory: the loop is fixed in a shadow page
+  UINT16    ScRaise;                // system call number of NtRaiseException (NtRaiseHardError is the next)
 } NT_KERNEL;
 
 STATIC CONST NT_KERNEL  mNtKernels[] = {
   { 0x57A58BEEu, 0x2C19A0, 0x2B63B0, 0x90BB0, 0x3EEAD0, 0x3F0330, 0x3E5E90, 0x524C00, 0x38DE8, 0x321218,
     0x4BBB8,
     { 0x910021A8, 0xF80105A8, 0x51000529, 0xF8010D8C, 0x35FFFF89 },
-    { 0x91004188, 0xA900B188, 0x51000529, 0xAA0803EC, 0x35FFFF89 }, 0x6B0, FALSE },
+    { 0x91004188, 0xA900B188, 0x51000529, 0xAA0803EC, 0x35FFFF89 }, 0x6B0, FALSE, 0x155 },
   { 0x59D19D6Du, 0x2C63C0, 0x2BB110, 0x16B128, 0x441B38, 0x441E20, 0x4B64C0, 0x4C5070, 0x2B5A8, 0x34DF98,
     0x11D8FC,
     { 0x91002148, 0xF8010548, 0x5100056B, 0xF8010D29, 0x35FFFF8B },
-    { 0x91004128, 0xA900A528, 0x5100056B, 0xAA0803E9, 0x35FFFF8B }, 0x6B8, TRUE },
+    { 0x91004128, 0xA900A528, 0x5100056B, 0xAA0803E9, 0x35FFFF8B }, 0x6B8, TRUE, 0x159 },
 };
 STATIC CONST NT_KERNEL  *mNt = &mNtKernels[0];
 
@@ -227,7 +228,7 @@ STATIC BOOLEAN          mWdtWindows;          // Woa64Wdt.sys took over: no more
 
 // a boot that neither crashes nor resets would only end with a long-press (a cold reset that wipes the ramoops log):
 // after PLANNED_RESET_S seconds of OS time the monitor logs a last snapshot and fires the APC watchdog itself (warm)
-#define PLANNED_RESET_S  240
+#define PLANNED_RESET_S  300
 STATIC UINT64           mOsStart;
 STATIC BOOLEAN          mPlannedReset;
 
@@ -1228,9 +1229,9 @@ LogCommandLine (
 
   Line[I] = 0;
   Log (Cpu, "      cmd: %s", Line);
-  if ((I > 12) && (Line[I - 12] == '-') && (Line[I - 11] == 'k') && (Line[I - 9] == 'W') && (Line[I - 8] == 'P') &&
-      (Line[I - 7] == 'N') && (Line[I - 1] == 'k')) {
-    mScDtb = Dtb & 0x0000FFFFFFFFF000ULL;                           // "-k WPNetwork": InputService's host
+  if ((I > 24) && (Line[I - 24] == 'R') && (Line[I - 23] == 'I') && (Line[I - 22] == 'L') && (Line[I - 21] == 'A') &&
+      (Line[I - 11] == 'S') && (Line[I - 4] == '.') && (Line[I - 1] == 'e')) {
+    mScDtb = Dtb & 0x0000FFFFFFFFF000ULL;                           // RILAdaptationService.exe
     mCalls = 0;
   }
 }
@@ -1402,8 +1403,9 @@ LogUserSyscall (
 
   switch (Num) {
     case 0x12: case 0x112: case 0x113: case 0x1D:                   // NtOpenKey(Ex, Transacted), NtCreateKey
+    case 0x115:                                                     // (15254: NtOpenKeyEx is 0x115)
     case 0x40: case 0x48: case 0x37: case 0x4A:                     // NtOpenEvent, NtCreateEvent, NtOpen/CreateSection
-    case 0x55: case 0x33: case 0x58: case 0x11F:                    // NtCreateFile, NtOpenFile, directory, symlink
+    case 0x55: case 0x33: case 0x58: case 0x11F: case 0x122:        // NtCreateFile, NtOpenFile, directory, symlink (15254: 0x122)
     case 0x116: case 0xAA: case 0x11D: case 0xAB:                   // mutant, semaphore, named pipe
       Oa = F->X[2];
       break;
@@ -1682,7 +1684,7 @@ LogUserStack (
     LogToken (Cpu, mTraceEp[T]);
   }
 
-  if (Num == 0x155) {                                         // NtRaiseException (record, context, first chance)
+  if ((mNt != NULL) && (Num == mNt->ScRaise)) {               // NtRaiseException (record, context, first chance)
     for (N = 0; N < 4; N++) {
       V[N] = 0;
     }
@@ -2801,98 +2803,26 @@ SvcWatch (
   __sync_lock_release (&mBusy);
 }
 
+//
+// The planned reset. Checked when a core idles and on every trapped device access: a busy system (OOBE on screen)
+// may never idle on core 0, and then ran on without it.
+//
+STATIC volatile UINT8  mPlannedResetTaken;
+
 STATIC
 VOID
-HandleWfi (
-  EL2_FRAME  *F,
-  UINTN      Cpu
+PlannedReset (
+  UINTN  Cpu
   )
 {
   CORE_SLOT  *Me = &mCoreSlot[Cpu];
-  UINT64     Now = READ_SYSREG (cntpct_el0);
-  UINT64     Deadline;
 
-  CORE_STAT  *St = &mCoreStat[Cpu];
-  UINT32     Intid;
-  UINTN      Index;
-
-  Me->Wfi++;
-  if (mOsRunning && (St->TrvmOn == 0)) {
-    // the kernel idles here: from now on reads of the MMU registers trap too, and the rare ones (a bugcheck saves
-    // them first thing) get a stack trace
-    St->TrvmOn = 1;
-    WRITE_SYSREG (hcr_el2, READ_SYSREG (hcr_el2) | HCR_TRVM);
-    __asm__ volatile ("isb" : : : "memory");
-    Log (Cpu, "first idle: MMU register reads trapped from now on");
-    LogAddr (Cpu, "idle at", F->Elr);
-    if (mLastKernelMsr != 0) {
-      LogAddr (Cpu, "last kernel msr at", mLastKernelMsr);
-    }
-  }
-
-  SvcWatch (Cpu, Now);
-  if (mOsRunning && (Now - Me->LastSample >= 10 * CNT_FREQ)) {
-    Me->LastSample = Now;
-    if (MMU_VERBOSE) {
-      Log (Cpu, "wfi #%d at %x (lr %x)", Me->Wfi, F->Elr, F->X[30]);
-    }
-  }
-
-  // process snapshots once a second over the first 12 s of OS time: session setup (smss children, csrss, winlogon)
-  // happens there and short-lived processes are gone by the later snapshots
-  // (then every 10 s up to the planned reset, so later short-lived processes get a name too)
-  if (mOsRunning && (Cpu == 0)) {
-    STATIC UINT64  mLastSnap;
-    UINT64         Sec = (Now - mOsStart) / CNT_FREQ;
-
-    if ((Sec >= 1) && (Sec < PLANNED_RESET_S) && (Sec > mLastSnap)) {             // every second: only new and gone processes are logged
-      CHAR8  Why[8];
-
-      mLastSnap = Sec;
-      Why[0] = 'O'; Why[1] = 'S'; Why[2] = '+';
-      Why[3] = (CHAR8)('0' + Sec / 100); Why[4] = (CHAR8)('0' + (Sec / 10) % 10); Why[5] = (CHAR8)('0' + Sec % 10);
-      Why[6] = 0;
-      LogProcesses (Cpu, Why);
-    }
-  }
-
-  // the APC watchdogs (CL0/CL1, S3C2410-style): Windows has no driver for them here, so they are reloaded once a
-  // second while the OS runs, for at most WDT_KICK_BUDGET seconds (after that the failsafe may fire, as before)
-  if (mOsRunning && (Cpu == 0) && mWdtWindows && (Now - mWdtLastKick >= 10 * CNT_FREQ)) {
-    mWdtLastKick = Now;                                     // Windows feeds them: show that WTCNT keeps being reloaded
-    Log (Cpu, "watchdogs (fed by Windows): CL0 WTCNT %x of %x, CL1 WTCNT %x of %x",
-         (UINT64)*(volatile UINT32 *)(UINTN)0x10060008ULL, (UINT64)*(volatile UINT32 *)(UINTN)0x10060004ULL,
-         (UINT64)*(volatile UINT32 *)(UINTN)0x10070008ULL, (UINT64)*(volatile UINT32 *)(UINTN)0x10070004ULL);
-  }
-
-  if (mOsRunning && (Cpu == 0) && !mWdtWindows && (mWdtKicks < WDT_KICK_BUDGET) && (Now - mWdtLastKick >= CNT_FREQ)) {
-    STATIC CONST UINT64  Wdt[2] = { 0x10060000ULL, 0x10070000ULL };
-
-    mWdtLastKick = Now;
-    for (Index = 0; Index < 2; Index++) {
-      if ((*(volatile UINT32 *)(UINTN)Wdt[Index] & 0x21) == 0x21) {          // WTCON: enabled, reset output on
-        *(volatile UINT32 *)(UINTN)(Wdt[Index] + 8) = *(volatile UINT32 *)(UINTN)(Wdt[Index] + 4);   // WTCNT = WTDAT
-      }
-    }
-
-    if ((mWdtKicks == 60) || (mWdtKicks == 150) || (mWdtKicks == 280)) {
-      LogProcesses (Cpu, (mWdtKicks == 60) ? "70 s" : (mWdtKicks == 150) ? "160 s" : "290 s");
-    }
-
-    if ((mWdtKicks == 0) || (mWdtKicks == 10) || (mWdtKicks == 60)) {
-      LogDisplay (Cpu, (mWdtKicks == 0) ? "OS start" : (mWdtKicks == 10) ? "+10 s" : "+60 s");
-      // (the test bars proved the panel shows this memory; no longer painted, so the screen shows only what Windows draws)
-    }
-
-    if (++mWdtKicks == 1) {
-      Log (Cpu, "watchdogs: reloaded every second from now on (for %d s)", (UINT64)WDT_KICK_BUDGET);
-    } else if (mWdtKicks == WDT_KICK_BUDGET) {
-      Log (Cpu, "watchdogs: kick budget used up, the failsafe may fire");
-    }
-  }
-
-  if (mOsRunning && (Cpu == 0) && !mPlannedReset && (Now - mOsStart >= PLANNED_RESET_S * CNT_FREQ)) {
+  if (mOsRunning && !mPlannedReset && (READ_SYSREG (cntpct_el0) - mOsStart >= PLANNED_RESET_S * CNT_FREQ) &&
+      !__atomic_test_and_set (&mPlannedResetTaken, __ATOMIC_SEQ_CST))
+  {
     STATIC CONST UINT64  WdtR[2] = { 0x10060000ULL, 0x10070000ULL };
+
+    UINT32  Index;
 
     mPlannedReset = TRUE;
     Log (Cpu, "planned reset after %d s of OS time (still alive, wfi #%d, watchdogs %s)", (UINT64)PLANNED_RESET_S,
@@ -2952,6 +2882,99 @@ HandleWfi (
       *(volatile UINT32 *)(UINTN)WdtR[Index] |= 0x21;         // WTCON: enable + reset output
     }
   }
+}
+
+STATIC
+VOID
+HandleWfi (
+  EL2_FRAME  *F,
+  UINTN      Cpu
+  )
+{
+  CORE_SLOT  *Me = &mCoreSlot[Cpu];
+  UINT64     Now = READ_SYSREG (cntpct_el0);
+  UINT64     Deadline;
+
+  CORE_STAT  *St = &mCoreStat[Cpu];
+  UINT32     Intid;
+  UINTN      Index;
+
+  Me->Wfi++;
+  if (mOsRunning && (St->TrvmOn == 0)) {
+    // the kernel idles here: from now on reads of the MMU registers trap too, and the rare ones (a bugcheck saves
+    // them first thing) get a stack trace
+    St->TrvmOn = 1;
+    WRITE_SYSREG (hcr_el2, READ_SYSREG (hcr_el2) | HCR_TRVM);
+    __asm__ volatile ("isb" : : : "memory");
+    Log (Cpu, "first idle: MMU register reads trapped from now on");
+    LogAddr (Cpu, "idle at", F->Elr);
+    if (mLastKernelMsr != 0) {
+      LogAddr (Cpu, "last kernel msr at", mLastKernelMsr);
+    }
+  }
+
+  SvcWatch (Cpu, Now);
+  if (mOsRunning && (Now - Me->LastSample >= 10 * CNT_FREQ)) {
+    Me->LastSample = Now;
+    if (MMU_VERBOSE) {
+      Log (Cpu, "wfi #%d at %x (lr %x)", Me->Wfi, F->Elr, F->X[30]);
+    }
+  }
+
+  // process snapshots once a second over the first 12 s of OS time: session setup (smss children, csrss, winlogon)
+  // happens there and short-lived processes are gone by the later snapshots
+  // (then every 10 s up to the planned reset, so later short-lived processes get a name too)
+  if (mOsRunning && (Cpu == 0)) {
+    STATIC UINT64  mLastSnap;
+    UINT64         Sec = (Now - mOsStart) / CNT_FREQ;
+
+    if ((Sec >= 1) && (Sec < 240) && (Sec > mLastSnap)) {             // every second: only new and gone processes are logged
+      CHAR8  Why[8];
+
+      mLastSnap = Sec;
+      Why[0] = 'O'; Why[1] = 'S'; Why[2] = '+';
+      Why[3] = (CHAR8)('0' + Sec / 100); Why[4] = (CHAR8)('0' + (Sec / 10) % 10); Why[5] = (CHAR8)('0' + Sec % 10);
+      Why[6] = 0;
+      LogProcesses (Cpu, Why);
+    }
+  }
+
+  // the APC watchdogs (CL0/CL1, S3C2410-style): Windows has no driver for them here, so they are reloaded once a
+  // second while the OS runs, for at most WDT_KICK_BUDGET seconds (after that the failsafe may fire, as before)
+  if (mOsRunning && (Cpu == 0) && mWdtWindows && (Now - mWdtLastKick >= 10 * CNT_FREQ)) {
+    mWdtLastKick = Now;                                     // Windows feeds them: show that WTCNT keeps being reloaded
+    Log (Cpu, "watchdogs (fed by Windows): CL0 WTCNT %x of %x, CL1 WTCNT %x of %x",
+         (UINT64)*(volatile UINT32 *)(UINTN)0x10060008ULL, (UINT64)*(volatile UINT32 *)(UINTN)0x10060004ULL,
+         (UINT64)*(volatile UINT32 *)(UINTN)0x10070008ULL, (UINT64)*(volatile UINT32 *)(UINTN)0x10070004ULL);
+  }
+
+  if (mOsRunning && (Cpu == 0) && !mWdtWindows && (mWdtKicks < WDT_KICK_BUDGET) && (Now - mWdtLastKick >= CNT_FREQ)) {
+    STATIC CONST UINT64  Wdt[2] = { 0x10060000ULL, 0x10070000ULL };
+
+    mWdtLastKick = Now;
+    for (Index = 0; Index < 2; Index++) {
+      if ((*(volatile UINT32 *)(UINTN)Wdt[Index] & 0x21) == 0x21) {          // WTCON: enabled, reset output on
+        *(volatile UINT32 *)(UINTN)(Wdt[Index] + 8) = *(volatile UINT32 *)(UINTN)(Wdt[Index] + 4);   // WTCNT = WTDAT
+      }
+    }
+
+    if ((mWdtKicks == 60) || (mWdtKicks == 150) || (mWdtKicks == 280)) {
+      LogProcesses (Cpu, (mWdtKicks == 60) ? "70 s" : (mWdtKicks == 150) ? "160 s" : "290 s");
+    }
+
+    if ((mWdtKicks == 0) || (mWdtKicks == 10) || (mWdtKicks == 60)) {
+      LogDisplay (Cpu, (mWdtKicks == 0) ? "OS start" : (mWdtKicks == 10) ? "+10 s" : "+60 s");
+      // (the test bars proved the panel shows this memory; no longer painted, so the screen shows only what Windows draws)
+    }
+
+    if (++mWdtKicks == 1) {
+      Log (Cpu, "watchdogs: reloaded every second from now on (for %d s)", (UINT64)WDT_KICK_BUDGET);
+    } else if (mWdtKicks == WDT_KICK_BUDGET) {
+      Log (Cpu, "watchdogs: kick budget used up, the failsafe may fire");
+    }
+  }
+
+  PlannedReset (Cpu);
 
   // the WFI itself: until an IRQ or FIQ is pending (ISR_EL1 at EL2 shows the physical lines) or 1 ms passed
   Deadline = Now + CNT_FREQ / 1000;
@@ -3157,7 +3180,8 @@ HandleMsr (
       }
 
       if ((((Value >> 26) & 0x3F) == 0x15) && ((READ_SYSREG (spsr_el1) & 0xF) == 0) &&
-          (((Value & 0xFFFF) == 0x155) || ((Value & 0xFFFF) == 0x2C) || ((Value & 0xFFFF) == 0x156))) {
+          (mNt != NULL) && (((Value & 0xFFFF) == mNt->ScRaise) || ((Value & 0xFFFF) == 0x2C) ||
+                            ((Value & 0xFFFF) == (UINT32)mNt->ScRaise + 1))) {
         LogUserStack (Cpu, F, Value & 0xFFFF);              // NtRaiseException, NtTerminateProcess, NtRaiseHardError
       }
     }
@@ -3957,6 +3981,25 @@ UfsVirtual (
 
       mVHce = (UINT32)*Value & 1;
       if (mVHce == 0) {
+        UINT32  Slot;
+
+        // what was under way when the OS gave up: the host's own view and the monitor's
+        Log (Cpu, "ufs virt: reset with pending %x shadow %x; host doorbell %x utrlcnr %x is %x", (UINT64)mUfsPending,
+             (UINT64)mShadowActive, (UINT64)*(volatile UINT32 *)(UINTN)UFSHCI_UTRLDBR,
+             (UINT64)*(volatile UINT32 *)(UINTN)0x13200064ULL, (UINT64)*(volatile UINT32 *)(UINTN)UFSHCI_IS);
+        Log (Cpu, "ufs virt:   hcs %x ie %x virtual is %x, requests so far %d", (UINT64)*(volatile UINT32 *)(UINTN)0x13200030ULL,
+             (UINT64)*(volatile UINT32 *)(UINTN)0x13200024ULL, (UINT64)mVIs, mShadowCount);
+        for (Slot = 0; Slot < 32; Slot++) {
+          if (((mUfsPending | mShadowActive) & (1u << Slot)) != 0) {
+            UINT32  *U = (UINT32 *)(VOID *)mShadowUcd[Slot];
+
+            Log (Cpu, "ufs virt:   slot %d: shadow upiu %x %x %x %x cdb %x %x", (UINT64)Slot, (UINT64)U[0], (UINT64)U[1],
+                 (UINT64)U[2], (UINT64)U[3], (UINT64)U[4], (UINT64)U[5]);
+            Log (Cpu, "ufs virt:   slot %d: bounce %d entries %d utrd %x dw %x %x", (UINT64)Slot, (UINT64)mShadow[Slot].Bounce,
+                 (UINT64)mShadow[Slot].Entries, mShadow[Slot].Utrd, (UINT64)mShadow[Slot].Dw[0], (UINT64)mShadow[Slot].Dw[2]);
+          }
+        }
+
         *(volatile UINT32 *)(UINTN)UFSHCI_UTRLRSR  = 0;
         *(volatile UINT32 *)(UINTN)UFSHCI_UTMRLRSR = 0;
         *(volatile UINT32 *)(UINTN)UFSHCI_IS       = 0xFFFFFFFF;
@@ -4057,6 +4100,8 @@ HandleDataAbort (
   UFS_LAST  *L    = &mUfsLast[Cpu];
   UINT32    Insn  = 0;
   UINT64    Pa;
+
+  PlannedReset (Cpu);
 
   if (((Iss & (1u << 24)) == 0) || !UfsTrapped (Ipa)) {
     // no syndrome (pair, writeback, ...) or not a UFS page: cannot be emulated -- log and skip the instruction
