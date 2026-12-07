@@ -64,9 +64,54 @@
 #define OTHER_BUDGET      30                   // unexpected traps logged per CPU
 #define SUMMARY_PERIOD    (5 * CNT_FREQ)
 #define TRACE_BUDGET      0                    // stack traces per CPU (reads of rarely read MMU registers)
-#define NT_TIMESTAMP      0x57A58BEEu          // 14901 ntoskrnl.exe
-#define NT_BUGCHECK_RVA   0x2C19A0ULL          // its KiBugCheckData (code, 4 parameters)
-#define NT_MODULELIST_RVA 0x2B63B0ULL          // its PsLoadedModuleList (exported)
+//
+// What the monitor knows about a kernel, by ntoskrnl.exe's timestamp: 14901 (RS_PRERELEASE) and 15254 (FEATURE2).
+// RVAs: KiBugCheckData (code, 4 parameters), PsLoadedModuleList, KeBugCheckEx, NtCreateFile, NtOpenFile,
+// IoCreateDevice, PsSetCreateProcessNotifyRoutineEx, RtlpExecuteHandlerForException, PsInitialSystemProcess; the
+// loop with the CONSTRAINED UNPREDICTABLE store (NtPatchUnpredictable) and its words before and after; the offset
+// PsGetProcessId reads in EPROCESS.
+//
+typedef struct {
+  UINT32    TimeStamp;
+  UINT64    BugCheck, ModuleList, Lcfg, CreateFile, OpenFile, IoCreateDevice, PsNotifyEx, CSpecific, SysProc;
+  UINT64    Loop;
+  UINT32    Old[5], New[5];
+  UINT32    Pid;
+  BOOLEAN   Shadow;                 // PatchGuard checks the kernel's memory: the loop is fixed in a shadow page
+} NT_KERNEL;
+
+STATIC CONST NT_KERNEL  mNtKernels[] = {
+  { 0x57A58BEEu, 0x2C19A0, 0x2B63B0, 0x90BB0, 0x3EEAD0, 0x3F0330, 0x3E5E90, 0x524C00, 0x38DE8, 0x321218,
+    0x4BBB8,
+    { 0x910021A8, 0xF80105A8, 0x51000529, 0xF8010D8C, 0x35FFFF89 },
+    { 0x91004188, 0xA900B188, 0x51000529, 0xAA0803EC, 0x35FFFF89 }, 0x6B0, FALSE },
+  { 0x59D19D6Du, 0x2C63C0, 0x2BB110, 0x16B128, 0x441B38, 0x441E20, 0x4B64C0, 0x4C5070, 0x2B5A8, 0x34DF98,
+    0x11D8FC,
+    { 0x91002148, 0xF8010548, 0x5100056B, 0xF8010D29, 0x35FFFF8B },
+    { 0x91004128, 0xA900A528, 0x5100056B, 0xAA0803E9, 0x35FFFF8B }, 0x6B8, TRUE },
+};
+STATIC CONST NT_KERNEL  *mNt = &mNtKernels[0];
+
+STATIC
+BOOLEAN
+NtKnown (
+  UINT32  TimeStamp
+  )
+{
+  UINT32  Index;
+
+  for (Index = 0; Index < sizeof (mNtKernels) / sizeof (mNtKernels[0]); Index++) {
+    if (mNtKernels[Index].TimeStamp == TimeStamp) {
+      mNt = &mNtKernels[Index];
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+#define NT_BUGCHECK_RVA       (mNt->BugCheck)
+#define NT_MODULELIST_RVA     (mNt->ModuleList)
 #define HVC_HELLO        0x4157               // the HVC the boot CPU makes right after the drop: proves the trap path
 
 #define HCR_RW            (1ULL << 31)
@@ -162,6 +207,8 @@ STATIC UINT64           mS2L2[512] __attribute__ ((aligned (4096)));
 STATIC UINT64           mS2L3[512] __attribute__ ((aligned (4096)));
 STATIC UFS_LAST         mUfsLast[NCPU];
 STATIC volatile UINT32  mUfsLogged;
+STATIC volatile UINT32  mShadowFlips;          // the shadowed kernel page: mapping switches,
+STATIC volatile UINT64  mShadowLoads;          // literal loads done at EL2
 STATIC volatile UINT64  mUfsTotal;
 STATIC CORE_STAT        mCoreStat[NCPU];
 STATIC GUEST_MODULE     mModule[24];
@@ -187,6 +234,13 @@ STATIC BOOLEAN          mPlannedReset;
 STATIC
 VOID
 NtPatchUnpredictable (
+  UINTN   Cpu,
+  UINT64  NtBase
+  );
+
+STATIC
+VOID
+NtShadowUnpredictable (
   UINTN   Cpu,
   UINT64  NtBase
   );
@@ -574,7 +628,7 @@ Summary (
     __asm__ volatile ("dsb sy" : : : "memory");
     LogDisplay (Cpu, mBugCheckLater == 1 ? "bugcheck +5 s, after civac" : "bugcheck +30 s, after civac");
   }
-  Log (Cpu, "summary: ufs accesses %d (%d logged)", mUfsTotal, (UINT64)mUfsLogged);
+  Log (Cpu, "summary: ufs accesses %d (%d logged); nt shadow switches %x, literal loads %x", mUfsTotal, (UINT64)mUfsLogged, (UINT64)mShadowFlips, mShadowLoads);
   for (Index = 0; Index < NCPU; Index++) {
     CORE_SLOT  *S  = &mCoreSlot[Index];
     CORE_STAT  *St = &mCoreStat[Index];
@@ -668,7 +722,7 @@ GuestRead32 (
 // caught kernel exception passes through. MDCR_EL2.TDE routes the breakpoint to EL2 -- and also traps the OS's own
 // debug register accesses, which are emulated here as RAZ/WI (MDSCR_EL1 kept as a shadow). Each hit logs the
 // EXCEPTION_RECORD and the faulting CONTEXT, then the breakpoint is off on that CPU until its next WFI trap.
-#define NT_CSPECIFIC_RVA  0x38DE8ULL           // 14901 ntoskrnl.exe: RtlpExecuteHandlerForException (every handler call)
+#define NT_CSPECIFIC_RVA      (mNt->CSpecific)
 #define EXC_LOG_BUDGET    80
 #define MDCR_TDE          (1ULL << 8)
 STATIC UINT64           mBpVa;                 // the breakpoint's VA once ntoskrnl is found
@@ -684,12 +738,12 @@ STATIC UINT64           mTraceEp[4];           // their EPROCESS
 STATIC UINT64           mTraceDtb[4];          // processes whose file opens are logged (TRACE_PROCESS names)
 STATIC UINT64           mBp1Va;                // breakpoint 1: nt FUN_1404a0b18 (image load config check)
 STATIC UINT32           mLcfgLogged;
-#define NT_LCFG_RVA       0x90BB0ULL      // KeBugCheckEx
+#define NT_LCFG_RVA           (mNt->Lcfg)
 #define BCR_ON            ((0xFULL << 5) | (1ULL << 1) | 1)
-#define NT_CREATEFILE_RVA 0x3EEAD0ULL     // 14901 ntoskrnl.exe: NtCreateFile, NtOpenFile (x2 = OBJECT_ATTRIBUTES)
-#define NT_OPENFILE_RVA   0x3F0330ULL
-#define NT_IOCREATEDEVICE_RVA  0x3E5E90ULL     // x2 = DeviceName
-#define NT_PSNOTIFYEX_RVA      0x524C00ULL     // PsSetCreateProcessNotifyRoutineEx (x0 = routine)
+#define NT_CREATEFILE_RVA     (mNt->CreateFile)
+#define NT_OPENFILE_RVA       (mNt->OpenFile)
+#define NT_IOCREATEDEVICE_RVA (mNt->IoCreateDevice)
+#define NT_PSNOTIFYEX_RVA     (mNt->PsNotifyEx)
 #define OPEN_LOG_BUDGET   6000
 STATIC UINT32           mExcLogged;
 STATIC UINT64           mMdscrShadow[NCPU];
@@ -825,7 +879,7 @@ ModuleOf (
     }
 
     Log (Cpu, "module at %x, size %x, timestamp %x", P, (UINT64)Size, (UINT64)Ts);
-    if ((Ts == NT_TIMESTAMP) && (mBugCheckPa == 0) && GuestPa (P + NT_BUGCHECK_RVA, &mBugCheckPa)) {
+    if ((mBugCheckPa == 0) && NtKnown (Ts) && GuestPa (P + NT_BUGCHECK_RVA, &mBugCheckPa)) {
       mNtBase = P;
       mBp1Va  = P + NT_LCFG_RVA;
       mBp2Va  = P + NT_CREATEFILE_RVA;
@@ -834,7 +888,11 @@ ModuleOf (
       mBp3Va  = P + NT_OPENFILE_RVA;
       mBpVa   = P + NT_CSPECIFIC_RVA;                    // exception tracing (BpArm at each CPU's next WFI)
       Log (Cpu, "ntoskrnl found: KiBugCheckData at %x (pa %x)", P + NT_BUGCHECK_RVA, mBugCheckPa);
-      NtPatchUnpredictable (Cpu, P);
+      if (mNt->Shadow) {
+        NtShadowUnpredictable (Cpu, P);
+      } else {
+        NtPatchUnpredictable (Cpu, P);
+      }
     }
   }
 
@@ -849,6 +907,7 @@ ModuleOf (
 // rewritten in place, same length and same effect (x8 and x13 are dead after it):
 //   add x8, x13, #8 / str x8, [x13], #16 / sub w9, w9, #1 / str x12, [x12, #16]! / cbnz w9
 //   add x8, x12, #16 / stp x8, x12, [x12, #8] / sub w9, w9, #1 / mov x12, x8      / cbnz w9
+// ntoskrnl 15254 has the same loop at RVA 0x11D8FC with x10, x9, w11 for x13, x12, w9 ("str x9, [x9, #0x10]!").
 //
 STATIC
 VOID
@@ -857,15 +916,15 @@ NtPatchUnpredictable (
   UINT64  NtBase
   )
 {
-  STATIC CONST UINT32  Old[5] = { 0x910021A8, 0xF80105A8, 0x51000529, 0xF8010D8C, 0x35FFFF89 };
-  STATIC CONST UINT32  New[5] = { 0x91004188, 0xA900B188, 0x51000529, 0xAA0803EC, 0x35FFFF89 };
+  CONST UINT32         *Old = mNt->Old;
+  CONST UINT32         *New = mNt->New;
   UINT64               Pa[5];
   UINT32               Index;
 
   for (Index = 0; Index < 5; Index++) {
-    if (!GuestPa (NtBase + 0x4BBB8 + Index * 4, &Pa[Index]) || (*(volatile UINT32 *)(UINTN)Pa[Index] != Old[Index])) {
+    if (!GuestPa (NtBase + mNt->Loop + Index * 4, &Pa[Index]) || (*(volatile UINT32 *)(UINTN)Pa[Index] != Old[Index])) {
       Log (Cpu, "ntoskrnl patch: word %d at +%x is not as expected (%x): not patched", (UINT64)Index,
-           (UINT64)(0x4BBB8 + Index * 4), Pa[Index] ? (UINT64)*(volatile UINT32 *)(UINTN)Pa[Index] : 0);
+           (UINT64)(mNt->Loop + Index * 4), Pa[Index] ? (UINT64)*(volatile UINT32 *)(UINTN)Pa[Index] : 0);
       return;
     }
   }
@@ -878,7 +937,151 @@ NtPatchUnpredictable (
   }
 
   __asm__ volatile ("dsb ish\n ic ialluis\n dsb ish\n isb" : : : "memory");
-  Log (Cpu, "ntoskrnl patch: str x12, [x12, #0x10]! loop at +4bbb8 rewritten (pa %x)", Pa[0]);
+  Log (Cpu, "ntoskrnl patch: unpredictable store loop at +%x rewritten (pa %x)", mNt->Loop, Pa[0]);
+}
+
+//
+// ntoskrnl 15254 checks its own memory (PatchGuard, "evaluation mode": a one-time debug break 0.7 s after the loop
+// was rewritten, which without a debugger is bugcheck 0x1E). There the kernel's page stays as it is and the fixed
+// loop is in a copy of the page, mNtShadow. Stage 2 maps the page's address either to the copy, execute-only, or to
+// the kernel's own page, read/write and never executable: an instruction fetch that finds the second mapping, and
+// a read that finds the first, fault to EL2 (permission fault at level 3), which switches to the other mapping and
+// lets the access run again. So what executes is always the copy and what is read is always the kernel's page.
+//
+STATIC UINT64           mS2K2[512] __attribute__ ((aligned (4096)));
+STATIC UINT64           mS2K3[512] __attribute__ ((aligned (4096)));
+STATIC UINT8            mNtShadow[4096] __attribute__ ((aligned (4096)));
+STATIC UINT64           mShadowPage;           // the kernel page's physical address (0: no shadow)
+STATIC UINT64           mShadowFetch;          // its level 3 entries: instruction fetches (the copy), data (its own)
+STATIC UINT64           mShadowData;
+
+STATIC
+VOID
+ShadowMap (
+  UINT64  Entry
+  )
+{
+  UINT64  Index = (mShadowPage >> 12) & 0x1FF;
+
+  mS2K3[Index] = Entry;
+  CleanLine ((UINT64)(UINTN)&mS2K3[Index]);
+  __asm__ volatile ("dsb ish\n tlbi ipas2e1is, %0\n dsb ish\n tlbi vmalle1is\n dsb ish\n isb" : : "r" (mShadowPage >> 12) : "memory");
+}
+
+// a stage-2 permission fault (instruction or data abort from EL1): is it the shadowed page's? then switch mappings
+STATIC
+BOOLEAN
+ShadowFault (
+  EL2_FRAME  *F,
+  UINTN      Cpu,
+  UINT64     Esr,
+  BOOLEAN    Fetch
+  )
+{
+  UINT64  Pa;
+  UINT64  InsnPa;
+  UINT32  Insn;
+  UINT32  Count;
+
+  if ((mShadowPage == 0) || ((Esr & 0x3C) != 0x0C) || !GuestPa (READ_SYSREG (far_el2), &Pa) ||
+      ((Pa & ~0xFFFULL) != mShadowPage))
+  {
+    return FALSE;
+  }
+
+  // the page's own code reads its literal pools all the time (a pool tag at +11daa8 for the code at +11d9a8): a
+  // PC-relative load (LDR/LDRSW literal, general register) is done here, from the kernel's own page, with no switch
+  if (!Fetch && GuestPa (F->Elr, &InsnPa)) {
+    Insn = *(volatile UINT32 *)(UINTN)InsnPa;
+    if (((Insn & 0x3F000000) == 0x18000000) && ((Insn >> 30) != 3)) {
+      UINT32  Rt = Insn & 31;
+      UINT64  Value;
+
+      switch (Insn >> 30) {
+        case 0:  Value = *(volatile UINT32 *)(UINTN)Pa; break;
+        case 1:  Value = *(volatile UINT64 *)(UINTN)Pa; break;
+        default: Value = (UINT64)(INT64)*(volatile INT32 *)(UINTN)Pa; break;
+      }
+
+      if (Rt != 31) {
+        F->X[Rt] = Value;
+      }
+
+      F->Elr += 4;
+      mShadowLoads++;
+      return TRUE;
+    }
+  }
+
+  ShadowMap (Fetch ? mShadowFetch : mShadowData);
+  Count = ++mShadowFlips;
+  if ((Count <= 8) || ((Count & (Count - 1)) == 0)) {
+    Log (Cpu, Fetch ? "ntoskrnl shadow: fetch at %x (switch %x)" : "ntoskrnl shadow: data access at %x (switch %x)", READ_SYSREG (far_el2), (UINT64)Count);
+  }
+
+  return TRUE;
+}
+
+STATIC
+VOID
+NtShadowUnpredictable (
+  UINTN   Cpu,
+  UINT64  NtBase
+  )
+{
+  CONST UINT64  Attr = (0xFULL << 2) | (3ULL << 8) | (1ULL << 10);     // normal write-back, inner shareable, AF
+  CONST UINT64  Rw   = Attr | (3ULL << 6);
+  UINT64        Pa, Gib, Mib2;
+  UINT32        Index;
+
+  if (!GuestPa (NtBase + mNt->Loop, &Pa) || (((Pa & 0xFFF) + 20) > 0x1000) || ((Pa >> 30) >= 512) ||
+      ((mS2L1[Pa >> 30] & 3) != 1))
+  {
+    Log (Cpu, "ntoskrnl shadow: loop at +%x (pa %x) cannot be shadowed", mNt->Loop, Pa);
+    return;
+  }
+
+  for (Index = 0; Index < 5; Index++) {
+    if (*(volatile UINT32 *)(UINTN)(Pa + Index * 4) != mNt->Old[Index]) {
+      Log (Cpu, "ntoskrnl shadow: word %d at +%x is not as expected (%x): no shadow", (UINT64)Index,
+           (UINT64)(mNt->Loop + Index * 4), (UINT64)*(volatile UINT32 *)(UINTN)(Pa + Index * 4));
+      return;
+    }
+  }
+
+  CopyMem (mNtShadow, (VOID *)(UINTN)(Pa & ~0xFFFULL), 4096);
+  for (Index = 0; Index < 5; Index++) {
+    *(UINT32 *)(VOID *)&mNtShadow[(Pa & 0xFFF) + Index * 4] = mNt->New[Index];
+  }
+
+  for (Index = 0; Index < 4096; Index += 64) {
+    __asm__ volatile ("dc cvau, %0" : : "r" ((UINT64)(UINTN)&mNtShadow[Index]) : "memory");
+  }
+
+  __asm__ volatile ("dsb ish\n ic ialluis\n dsb ish\n isb" : : : "memory");
+
+  Gib  = Pa >> 30;
+  Mib2 = (Pa >> 21) & 0x1FF;
+  for (Index = 0; Index < 512; Index++) {
+    mS2K2[Index] = (Gib << 30) | ((UINT64)Index << 21) | Rw | 1;
+    mS2K3[Index] = (Gib << 30) | (Mib2 << 21) | ((UINT64)Index << 12) | Rw | 3;
+  }
+
+  mShadowPage  = Pa & ~0xFFFULL;
+  mShadowFetch = (UINT64)(UINTN)mNtShadow | Attr | 3;                  // S2AP none, executable
+  mShadowData  = mShadowPage | Rw | (1ULL << 54) | 3;                  // read/write, never executable
+  mS2K3[(Pa >> 12) & 0x1FF] = mShadowFetch;
+  mS2K2[Mib2] = (UINT64)(UINTN)mS2K3 | 3;
+  for (Index = 0; Index < 512; Index += 8) {
+    CleanLine ((UINT64)(UINTN)&mS2K2[Index]);
+    CleanLine ((UINT64)(UINTN)&mS2K3[Index]);
+  }
+
+  mS2L1[Gib] = (UINT64)(UINTN)mS2K2 | 3;
+  CleanLine ((UINT64)(UINTN)&mS2L1[Gib]);
+  __asm__ volatile ("dsb ish\n tlbi vmalls12e1is\n dsb ish\n isb" : : : "memory");
+  Log (Cpu, "ntoskrnl shadow: unpredictable store loop at +%x fixed in a shadow of page %x (fetches only)", mNt->Loop,
+       mShadowPage);
 }
 
 //
@@ -886,7 +1089,7 @@ NtPatchUnpredictable (
 // EPROCESS.ActiveProcessLinks. ImageFileName is at +0x3F8 (PsGetProcessImageFileName); the list's offset is found
 // at run time (a LIST_ENTRY whose neighbours link back and carry a printable name), UniqueProcessId 8 bytes before.
 //
-#define NT_SYSPROC_RVA   0x321218
+#define NT_SYSPROC_RVA        (mNt->SysProc)
 #define EP_NAME          0x3F8
 
 STATIC
@@ -1876,7 +2079,7 @@ LogProcesses (
   for (Count = 0, Entry = Sys + Links; Count < 80; Count++) {
     Pid    = 0;
     Parent = 0;
-    GuestRead64 (Entry - Links + 0x6B0, &Pid);                // PsGetProcessId
+    GuestRead64 (Entry - Links + mNt->Pid, &Pid);                // PsGetProcessId
     GuestRead64 (Entry - Links + 0x390, &Parent);
     if (!EpName (Entry - Links, Name)) {
       Name[0] = '?';
@@ -2185,7 +2388,7 @@ CheckBugCheck (
     CHAR8   Died[16];
     UINT64  DiedPid = 0;
 
-    GuestRead64 (Data[1] + 0x6B0, &DiedPid);
+    GuestRead64 (Data[1] + mNt->Pid, &DiedPid);
     if (EpName (Data[1], Died)) {
       Log (Cpu, "  critical process that died: pid %d %s, exit status %x", DiedPid, Died,
            (UINT64)G32 (Data[1] + 0x5C4));                      // PsGetProcessExitStatus: EPROCESS+0x5C4
@@ -3895,8 +4098,12 @@ HandleDataAbort (
   }
 
   if (!Write) {
-    if ((Ipa == 0x13200058ULL) && ((mUfsPending & ~(UINT32)Value) != 0)) {
-      UINT32  Done = mUfsPending & ~(UINT32)Value;
+    // a request is seen completed when the OS reads the doorbell (its bit clear) or, as storufs 15254 does, the
+    // UFSHCI 3.0 completion notification register UTRLCNR (+0x64, its bit set)
+    if (((Ipa == 0x13200058ULL) && ((mUfsPending & ~(UINT32)Value) != 0)) ||
+        ((Ipa == 0x13200064ULL) && ((mUfsPending & (UINT32)Value) != 0)))
+    {
+      UINT32  Done = (Ipa == 0x13200058ULL) ? (mUfsPending & ~(UINT32)Value) : (mUfsPending & (UINT32)Value);
       UINT32  Slot;
 
       for (Slot = 0; Slot < 32; Slot++) {
@@ -4191,7 +4398,24 @@ Woa64El2Sync (
       break;
 
     case 0x24:                                              // data abort from EL1: a stage-2 fault (UFS registers)
-      HandleDataAbort (F, Cpu, Esr);
+      if (!ShadowFault (F, Cpu, Esr, FALSE)) {
+        HandleDataAbort (F, Cpu, Esr);
+      }
+
+      break;
+
+    case 0x20:                                              // instruction abort from EL1: the shadowed kernel page
+      if (!ShadowFault (F, Cpu, Esr, TRUE)) {
+        if (Me->Other < OTHER_BUDGET) {
+          Log (Cpu, "unexpected instruction abort: ESR %x ELR %x FAR %x: cpu stopped", Esr, F->Elr, READ_SYSREG (far_el2));
+        }
+
+        Me->Other++;
+        for ( ; ;) {
+          __asm__ volatile ("wfi");
+        }
+      }
+
       break;
 
     default:
