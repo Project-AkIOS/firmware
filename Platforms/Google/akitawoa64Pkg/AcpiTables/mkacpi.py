@@ -28,7 +28,7 @@ CREATOR_REVISION = 1
 
 NCPU = 9
 MPIDR = [i << 8 for i in range(NCPU)]
-EFFICIENCY = [0, 0, 0, 0, 1, 1, 1, 1, 2]   # MADT: lower is more efficient (A510 < A715 < X3)
+EFFICIENCY = [0] * 9   # MADT: one class for all. With 0,0,0,0,1,1,1,1,2 Windows (no PPM/PEP to unpark) ran everything on the A510s, the A715s and X3 stayed idle (boots r5, r14, r15)
 GICD_BASE = 0x10400000
 GICR_BASE = 0x10440000
 GICR_STRIDE = 0x20000
