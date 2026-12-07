@@ -211,6 +211,8 @@ STATIC volatile UINT32  mUfsLogged;
 STATIC volatile UINT32  mShadowFlips;          // the shadowed kernel page: mapping switches,
 STATIC volatile UINT64  mShadowLoads;          // literal loads done at EL2
 STATIC volatile UINT64  mUfsTotal;
+VOID UfsStallCheck (UINTN Cpu);
+STATIC VOID UfsLostCompletionCheck (UINTN Cpu, UINT64 Now);
 STATIC CORE_STAT        mCoreStat[NCPU];
 STATIC GUEST_MODULE     mModule[24];
 STATIC UINT32           mModuleCount;
@@ -630,6 +632,7 @@ Summary (
     LogDisplay (Cpu, mBugCheckLater == 1 ? "bugcheck +5 s, after civac" : "bugcheck +30 s, after civac");
   }
   Log (Cpu, "summary: ufs accesses %d (%d logged); nt shadow switches %x, literal loads %x", mUfsTotal, (UINT64)mUfsLogged, (UINT64)mShadowFlips, mShadowLoads);
+  UfsStallCheck (Cpu);
   for (Index = 0; Index < NCPU; Index++) {
     CORE_SLOT  *S  = &mCoreSlot[Index];
     CORE_STAT  *St = &mCoreStat[Index];
@@ -735,6 +738,7 @@ STATIC UINT64           mBp5Va;                // breakpoint 5: PsSetCreateProce
 STATIC UINT64           mBp5Ret[NCPU];
 STATIC UINT64           mScDtb;                // svchost -k WPNetwork (the newest): its system calls are logged
 STATIC UINT32           mCalls;                // .. so many so far (LogUserSyscall)
+STATIC BOOLEAN          mOobeSc;               // the first oobe.exe took over mScDtb
 STATIC UINT64           mTraceEp[4];           // their EPROCESS
 STATIC UINT64           mTraceDtb[4];          // processes whose file opens are logged (TRACE_PROCESS names)
 STATIC UINT64           mBp1Va;                // breakpoint 1: nt FUN_1404a0b18 (image load config check)
@@ -1544,6 +1548,16 @@ LogUserSyscall (
     return;                                                         // CLSID\.., Interface\.., InprocServer32, TreatAs, ProxyStub..
   }
 
+  if (mOobeSc && (Num != 0x1D) && (Num != 0x75) && (Num != 0x76) &&
+      ((Oa == 0) || ((F->X[1] & 0x520D0006ULL) == 0))) {
+    return;                                                         // oobe: only creates, ALPC connects and opens for
+  }                                                                 // write/delete/DAC/MAXIMUM_ALLOWED/GENERIC_ALL|WRITE
+
+  if (((Name[0] == '\\') && (Name[1] == 'D') && (Name[8] == 'D') && (Name[18] == 'C') && (Name[20] == 'N')) ||
+      ((Name[0] == '\\') && (Name[1] == '?') && (Name[4] == 'M') && (Name[5] == 'O') && (Name[6] == 'D'))) {
+    return;                                                         // oobe's polling: \Device\DeviceApi\CMNotify, \??\MODEM#..
+  }
+
   mCalls++;
   if ((Oa != 0) || (Us != 0)) {
     Log (Cpu, "scn %x root %x %s | acc %x lr %x", Num, Root & 0xFFFFFFFF, Name, F->X[1], F->X[30]);
@@ -1694,6 +1708,17 @@ LogUserStack (
     SpaceRead64 (Dtb, F->X[0] + 0x20, &V[2]);
     SpaceRead64 (Dtb, F->X[0] + 0x28, &V[3]);
     Log (Cpu, "  record: code/flags %x address %x params %x %x", V[0], V[1], V[2], V[3]);
+    if ((V[3] >> 48) == 0) {                                  // Information[1] as a pointer (UIX's 0xE0554958 passes
+      UINT64  P[4];                                           // its error block there): its first 32 bytes
+      UINTN   K;
+
+      for (K = 0; K < 4; K++) {
+        P[K] = 0;
+        SpaceRead64 (Dtb, V[3] + K * 8, &P[K]);
+      }
+
+      Log (Cpu, "  param block: %x %x %x %x", P[0], P[1], P[2], P[3]);
+    }
     V[0] = V[1] = V[2] = 0;
     SpaceRead64 (Dtb, F->X[1] + 0x108, &V[0]);
     SpaceRead64 (Dtb, F->X[1] + 0xF8, &V[1]);
@@ -2120,15 +2145,27 @@ LogProcesses (
     Log (Cpu, "  pid %d (parent %d) %s, dtb %x", Pid, Parent, Name, Dtb);
     if (((Name[0] == 's') && (Name[1] == 'i') && (Name[2] == 'h')) ||                 // sihost.exe, dwm.exe: trace
         ((Name[0] == 'd') && (Name[1] == 'w') && (Name[2] == 'm')) ||
-        ((Name[0] == 'o') && (Name[1] == 'o') && (Name[2] == 'b'))) {                 // their file opens from now on
-      UINTN  T;
+        ((Name[0] == 'o') && (Name[1] == 'o') && (Name[2] == 'b')) ||                 // their file opens from now on
+        ((Name[0] == 'a') && (Name[1] == '3') && (Name[2] == '2'))) {                 // a32*: the ARM32 tests
+      UINTN    T;
+      BOOLEAN  A32 = (Name[0] == 'a') && (Name[1] == '3') && (Name[2] == '2');
 
-      for (T = 0; T < 4; T++) {
+      if (A32) {                                              // slot 3 belongs to the newest a32* process: the oobe
+        mTraceDtb[3] = 0;                                     // restarts used to fill all four before it started
+      }
+
+      for (T = A32 ? 3 : 0; T < (A32 ? 4u : 3u); T++) {
         if ((mTraceDtb[T] == 0) || (mTraceDtb[T] == (Dtb & 0x0000FFFFFFFFF000ULL))) {
           mTraceDtb[T] = Dtb & 0x0000FFFFFFFFF000ULL;
           mTraceEp[T]  = Entry - Links;
           if (Name[0] == '#') {
             mScDtb = Dtb & 0x0000FFFFFFFFF000ULL;
+          }
+
+          if ((Name[0] == 'o') && (Name[1] == 'o') && (Name[2] == 'b') && !mOobeSc) {
+            mOobeSc = TRUE;                                   // the first oobe.exe: its named system calls up to the
+            mScDtb  = Dtb & 0x0000FFFFFFFFF000ULL;            // E_ACCESSDENIED in SetOOBELanguageAndCountry (r16-r19)
+            mCalls  = 0;
           }
 
           break;
@@ -2417,6 +2454,21 @@ CheckBugCheck (
 
       Name[I] = 0;
       Log (Cpu, "  parameter %d as a wide string: %s", (UINT64)P, Name);
+    }
+  }
+  if ((UINT32)Data[0] == 0x2B) {                            // PANIC_STACK_SWITCH: P1 the trap frame, raw (r17)
+    UINTN  W;
+
+    for (W = 0; W < 0x200 / 8; W += 4) {
+      UINT64  Q[4];
+      UINTN   K;
+
+      for (K = 0; K < 4; K++) {
+        Q[K] = 0;
+        GuestRead64 (Data[1] + (W + K) * 8, &Q[K]);
+      }
+
+      Log (Cpu, "  trap +%x: %x %x %x %x", (UINT64)W * 8, Q[0], Q[1], Q[2], Q[3]);
     }
   }
   LogDisplay (Cpu, "bugcheck");
@@ -2928,7 +2980,7 @@ HandleWfi (
     STATIC UINT64  mLastSnap;
     UINT64         Sec = (Now - mOsStart) / CNT_FREQ;
 
-    if ((Sec >= 1) && (Sec < 240) && (Sec > mLastSnap)) {             // every second: only new and gone processes are logged
+    if ((Sec >= 1) && (Sec < PLANNED_RESET_S) && (Sec > mLastSnap)) {             // every second: only new and gone processes are logged
       CHAR8  Why[8];
 
       mLastSnap = Sec;
@@ -2975,6 +3027,7 @@ HandleWfi (
   }
 
   PlannedReset (Cpu);
+  UfsLostCompletionCheck (Cpu, Now);
 
   // the WFI itself: until an IRQ or FIQ is pending (ISR_EL1 at EL2 shows the physical lines) or 1 ms passed
   Deadline = Now + CNT_FREQ / 1000;
@@ -3175,6 +3228,10 @@ HandleMsr (
     St->Reads++;
     if (Key == 0x30520) {
       NoteSvc (Value);
+      if ((Value & 0xFC00FFFF) == 0x5400FFFF) {               // EL0 svc #0xffff: wowarmhw's AArch32 switch, ends in 2B
+        Log (Cpu, "svc #0xffff (AArch32 switch) at %x, x15 %x x16 %x: the stock wowarmhw.dll is running", F->Elr,
+             F->X[15], F->X[16]);
+      }
       if ((((Value >> 26) & 0x3F) == 0x15) && ((READ_SYSREG (spsr_el1) & 0xF) == 0)) {
         LogUserSyscall (Cpu, F, Value & 0xFFFF);
       }
@@ -3241,12 +3298,24 @@ HandleMsr (
 // Stage 2: the UFS host's register pages are left out, so the OS's accesses fault to EL2 (EC 0x24), where they are
 // done for it at the same width and logged. A run of identical accesses (polling) is logged once, with a count.
 //
+//
+// UFS_EMULATE 1: the host's register pages are left out of stage 2 and every access is emulated, for the inbox
+// storufs.sys (Qualcomm path: link start-up and power mode faked, nexus type per doorbell, response areas widened,
+// PRDT split on shadow descriptors). 0: Woa64Ufs.sys (DSDT UFS0 _HID AKWP0001) does all that itself and the pages
+// are mapped like any other device memory, without a trap per register access.
+//
+#define UFS_EMULATE  0
+
 STATIC
 BOOLEAN
 UfsTrapped (
   UINT64  Pa
   )
 {
+  if (!UFS_EMULATE) {
+    return FALSE;
+  }
+
   return ((Pa >= 0x13200000ULL) && (Pa < 0x13210000ULL)) ||       // UFSHCI, vendor HCI, UniPro, ...
          ((Pa >= 0x13280000ULL) && (Pa < 0x13288000ULL)) ||       // PHY
          ((Pa >= 0x132A0000ULL) && (Pa < 0x132AB000ULL));         // FMP / crypto
@@ -3277,6 +3346,10 @@ UfsTrapped (
 #define UFS_VS_NEXUS     0x13201140ULL               // vendor HCI (0x13201100) + VS_UTRL_NEXUS_TYPE (0x40)
 #define IS_UPMS          (1u << 4)
 #define IS_UCCS          (1u << 10)
+#define IS_UHXS          (1u << 5)
+#define IS_UHES          (1u << 6)
+#define UFSHCI_IE        0x13200024ULL
+#define UFSHCI_UTRLCNR   0x13200064ULL
 
 STATIC UINT32  mVHce = 1;
 STATIC UINT32  mVIs;                                        // virtual interrupt status bits (UCCS, UPMS)
@@ -3948,6 +4021,10 @@ UfsSetNexus (
   __asm__ volatile ("dsb sy" : : : "memory");
 }
 
+STATIC UINT32  mHibernLogged;
+STATIC UINT32  mUicLogged;
+STATIC UINT32  mIeLogged;
+
 STATIC
 BOOLEAN
 UfsVirtual (
@@ -4060,12 +4137,105 @@ UfsVirtual (
         return TRUE;
       }
 
+      if (((Cmd == 0x17) || (Cmd == 0x18)) ? (mHibernLogged++ < 6) : (mUicLogged++ < 100)) {
+        Log (Cpu, "ufs uic: cmd %x arg1 %x arg3 %x goes to the host", (UINT64)Cmd,
+             (UINT64)*(volatile UINT32 *)(UINTN)UFSHCI_ARG1, (UINT64)*(volatile UINT32 *)(UINTN)(UFSHCI_ARG1 + 8));
+      }
+
       mVArg2Valid = 0;
+      return FALSE;
+
+    case UFSHCI_IE:
+      if (Write && (mIeLogged++ < 60)) {
+        Log (Cpu, "ufs virt: IE <- %x (pending %x)", *Value, (UINT64)mUfsPending);
+      }
+
       return FALSE;
 
     default:
       return FALSE;
   }
+}
+
+//
+// Lost completion interrupts. The Exynos host sometimes finishes requests (doorbell bit clear, UTRLCNR bit set)
+// without IS.UTRCS, so its level interrupt (INTID 498) never rises and storufs, which only looks at UTRLCNR from its
+// interrupt DPC, waits for its 40 s request timeout and resets the host (r6: 75 s, r7: 25 s; storufs' recovery after
+// that reset fails and ends in DPC_WATCHDOG_VIOLATION). Seen from idle cores' WFI traps, at most once a millisecond:
+// requests finished for over 2 ms with IS.UTRCS clear get a virtual UTRCS (so storufs' ISR claims the interrupt)
+// and INTID 498 set pending at the distributor (a level interrupt pended by software is no longer pending once
+// acknowledged). Then at least 5 ms until the next.
+//
+#define GICD_BASE        0x10400000ULL
+#define UFS_INTID        498
+#define IS_UTRCS         (1u << 0)
+STATIC UINT64  mLostCheck;
+STATIC UINT64  mLostSince;
+STATIC UINT64  mLostKick;
+STATIC UINT32  mLostKicks;
+
+STATIC
+VOID
+UfsLostCompletionCheck (
+  UINTN   Cpu,
+  UINT64  Now
+  )
+{
+  UINT32  Lost;
+
+  if ((mUfsPending == 0) || (mVHce == 0) || (Now - mLostCheck < CNT_FREQ / 1000)) {
+    return;
+  }
+
+  mLostCheck = Now;
+  Lost = mUfsPending & *(volatile UINT32 *)(UINTN)UFSHCI_UTRLCNR & ~*(volatile UINT32 *)(UINTN)UFSHCI_UTRLDBR;
+  if ((Lost == 0) || ((*(volatile UINT32 *)(UINTN)UFSHCI_IS & IS_UTRCS) != 0) || ((mVIs & IS_UTRCS) != 0) ||
+      ((*(volatile UINT32 *)(UINTN)UFSHCI_IE & IS_UTRCS) == 0))
+  {
+    mLostSince = 0;
+    return;
+  }
+
+  if (mLostSince == 0) {
+    mLostSince = Now;
+    return;
+  }
+
+  if ((Now - mLostSince < CNT_FREQ / 500) || (Now - mLostKick < CNT_FREQ / 200)) {
+    return;
+  }
+
+  // r8 raised INTID 498 at the distributor here (and a virtual UTRCS): Windows stopped with INTERRUPT_EXCEPTION_NOT_
+  // HANDLED (3D) at 8.7 s. Now only logged; Woa64Ufs polls instead.
+  mLostKick  = Now;
+  mLostSince = 0;
+  if (mLostKicks++ < 40) {
+    Log (Cpu, "ufs lost completion: slots %x finished without IS.UTRCS (%d so far)", (UINT64)Lost, (UINT64)mLostKicks);
+  }
+}
+
+//
+// Every summary (5 s): requests the host finished (doorbell clear, UTRLCNR set) that the OS has not collected since
+// the last summary. That is a lost completion interrupt: log what the OS would have seen.
+//
+VOID
+UfsStallCheck (
+  UINTN  Cpu
+  )
+{
+  STATIC UINT32  Last;
+  STATIC UINT32  Logged;
+  UINT32         Pending = mUfsPending;
+
+  if ((Pending != 0) && (Pending == Last) && (Logged < 40)) {
+    Logged++;
+    Log (Cpu, "ufs stall: pending %x for 5 s; host doorbell %x utrlcnr %x is %x ie %x (virtual is %x) hcs %x",
+         (UINT64)Pending, (UINT64)*(volatile UINT32 *)(UINTN)UFSHCI_UTRLDBR,
+         (UINT64)*(volatile UINT32 *)(UINTN)UFSHCI_UTRLCNR, (UINT64)*(volatile UINT32 *)(UINTN)UFSHCI_IS,
+         (UINT64)*(volatile UINT32 *)(UINTN)UFSHCI_IE, (UINT64)mVIs, (UINT64)*(volatile UINT32 *)(UINTN)UFSHCI_HCS);
+  }
+
+  Last = Pending;
 }
 
 STATIC
