@@ -26,9 +26,10 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "AKIOS ", "AKITAWOA", 0x00000002)
         // UFS host (samsung,exynos-ufs, ufs@13200000): HCI, vendor HCI, UniPro, UFS-P (protector), PHY, CPort
         Device (UFS0)
         {
-            Name (_HID, "QCOM24A5")              // storufs.inf's Qualcomm UFS ID (in the image's DriverDatabase)
-            Name (_CID, "ACPI\\CC_010901")       // taken verbatim (backslash): storufs.inf's generic UFSHCI ID
-            Name (_CLS, Package () { 0x01, 0x09, 0x01 })  // mass storage / UFS / UFSHCI (ACPI\CLS_0001&SUBCLS_0009&PI_01)
+            // Woa64Ufs.sys (woa64/akita/Woa64Ufs): our Storport miniport for this Exynos host. No storufs IDs
+            // (QCOM24A5, CC_010901, _CLS 01/09/01): storufs needed the monitor to emulate the host (UFS_EMULATE)
+            // and lost completion interrupts on it (boots r6-r8)
+            Name (_HID, "AKWP0001")
             Name (_UID, 0)
             Name (_CCA, 0)                      // not cache-coherent
             Name (_CRS, ResourceTemplate ()
@@ -68,6 +69,38 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "AKIOS ", "AKITAWOA", 0x00000002)
                 Memory32Fixed (ReadWrite, 0xFAC00000, 0x00A00000)                     // framebuffer (Display Reserved)
                 // DECON0 frame start/done (SPI 275/274) are left out until a driver services them: Woa64Display only
                 // copies into the framebuffer, and an unclaimed level interrupt would storm
+            })
+        }
+
+        // touch screen: Goodix GT9895 on the SPI controller spi@111D0000 (USI2 of HSI0), run by Woa64Touch (polled:
+        // its interrupt line gpn0-0 is read as a pin). In this order: the SPI controller, CMU_HSI0 from its muxes,
+        // sysreg_hsi0, the gpn0 bank (interrupt line), the pinctrl@10C40000 banks (gpp21-2, reset), ACPM's mailbox and
+        // SRAM (the chip's supplies are PMIC regulators, switched through Google's power firmware)
+        Device (TCH0)
+        {
+            Name (_HID, "AKWP0004")
+            Name (_UID, 0)
+            Name (_CRS, ResourceTemplate ()
+            {
+                Memory32Fixed (ReadWrite, 0x111D0000, 0x00000100)
+                Memory32Fixed (ReadWrite, 0x11001000, 0x00002000)
+                Memory32Fixed (ReadWrite, 0x11021000, 0x00001000)
+                Memory32Fixed (ReadWrite, 0x15060000, 0x00001000)
+                Memory32Fixed (ReadWrite, 0x10C40000, 0x00001000)
+                Memory32Fixed (ReadWrite, 0x15110000, 0x00001000)
+                Memory32Fixed (ReadWrite, 0x15700000, 0x00058000)
+            })
+        }
+
+        // keys: power (gpa4-0), volume down (gpa4-1), volume up (gpa6-2) of the always-on pin controller
+        // pinctrl@154D0000, active low; Woa64Buttons reads them (polled, read-only)
+        Device (BTN0)
+        {
+            Name (_HID, "AKWP0005")
+            Name (_UID, 0)
+            Name (_CRS, ResourceTemplate ()
+            {
+                Memory32Fixed (ReadWrite, 0x154D0000, 0x00001000)
             })
         }
     }
