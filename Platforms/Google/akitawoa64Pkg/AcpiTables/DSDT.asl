@@ -103,5 +103,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "AKIOS ", "AKITAWOA", 0x00000002)
                 Memory32Fixed (ReadWrite, 0x154D0000, 0x00001000)
             })
         }
+
+        // battery: the MAX77759 fuel gauge (i2c address 0x36) and charger (0x69) on hsi2c@10CB0000 (USI, 400 kHz, left
+        // configured by the bootloader); Woa64Battery reads both over that controller (polled, read-only on the chips)
+        Device (BAT0)
+        {
+            Name (_HID, "AKWP0006")
+            Name (_UID, 0)
+            Name (_CRS, ResourceTemplate ()
+            {
+                Memory32Fixed (ReadWrite, 0x10CB0000, 0x00001000)
+            })
+        }
     }
 }
