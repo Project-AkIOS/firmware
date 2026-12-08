@@ -223,14 +223,15 @@ STATIC UINT64           mBugCheckTime;                    // cntpct when the bug
 STATIC UINT32           mBugCheckLater;                   // after-bugcheck display samples done (+5 s, +30 s)
 STATIC UINT64           mNtBase;
 
-#define WDT_KICK_BUDGET  300
+#define WDT_KICK_BUDGET  300                      // 0: no limit (hands-on builds)
 STATIC UINT32           mWdtKicks;
 STATIC UINT64           mWdtLastKick;
 STATIC BOOLEAN          mWdtWindows;          // Woa64Wdt.sys took over: no more kicks here, WTCNT logged instead
 
 // a boot that neither crashes nor resets would only end with a long-press (a cold reset that wipes the ramoops log):
 // after PLANNED_RESET_S seconds of OS time the monitor logs a last snapshot and fires the APC watchdog itself (warm)
-#define PLANNED_RESET_S  300
+#define PLANNED_RESET_S  300                      // 0: never (hands-on builds: the boot runs until a reset)
+#define SNAPSHOT_S       (PLANNED_RESET_S ? PLANNED_RESET_S : 300)   // process snapshots end here
 STATIC UINT64           mOsStart;
 STATIC BOOLEAN          mPlannedReset;
 
@@ -2869,7 +2870,7 @@ PlannedReset (
 {
   CORE_SLOT  *Me = &mCoreSlot[Cpu];
 
-  if (mOsRunning && !mPlannedReset && (READ_SYSREG (cntpct_el0) - mOsStart >= PLANNED_RESET_S * CNT_FREQ) &&
+  if ((PLANNED_RESET_S != 0) && mOsRunning && !mPlannedReset && (READ_SYSREG (cntpct_el0) - mOsStart >= PLANNED_RESET_S * CNT_FREQ) &&
       !__atomic_test_and_set (&mPlannedResetTaken, __ATOMIC_SEQ_CST))
   {
     STATIC CONST UINT64  WdtR[2] = { 0x10060000ULL, 0x10070000ULL };
@@ -2980,7 +2981,7 @@ HandleWfi (
     STATIC UINT64  mLastSnap;
     UINT64         Sec = (Now - mOsStart) / CNT_FREQ;
 
-    if ((Sec >= 1) && (Sec < PLANNED_RESET_S) && (Sec > mLastSnap)) {             // every second: only new and gone processes are logged
+    if ((Sec >= 1) && (Sec < SNAPSHOT_S) && (Sec > mLastSnap)) {             // every second: only new and gone processes are logged
       CHAR8  Why[8];
 
       mLastSnap = Sec;
@@ -3000,7 +3001,7 @@ HandleWfi (
          (UINT64)*(volatile UINT32 *)(UINTN)0x10070008ULL, (UINT64)*(volatile UINT32 *)(UINTN)0x10070004ULL);
   }
 
-  if (mOsRunning && (Cpu == 0) && !mWdtWindows && (mWdtKicks < WDT_KICK_BUDGET) && (Now - mWdtLastKick >= CNT_FREQ)) {
+  if (mOsRunning && (Cpu == 0) && !mWdtWindows && ((WDT_KICK_BUDGET == 0) || (mWdtKicks < WDT_KICK_BUDGET)) && (Now - mWdtLastKick >= CNT_FREQ)) {
     STATIC CONST UINT64  Wdt[2] = { 0x10060000ULL, 0x10070000ULL };
 
     mWdtLastKick = Now;
@@ -3020,7 +3021,7 @@ HandleWfi (
     }
 
     if (++mWdtKicks == 1) {
-      Log (Cpu, "watchdogs: reloaded every second from now on (for %d s)", (UINT64)WDT_KICK_BUDGET);
+      Log (Cpu, "watchdogs: reloaded every second from now on (for %d s, 0 = no limit)", (UINT64)WDT_KICK_BUDGET);
     } else if (mWdtKicks == WDT_KICK_BUDGET) {
       Log (Cpu, "watchdogs: kick budget used up, the failsafe may fire");
     }
