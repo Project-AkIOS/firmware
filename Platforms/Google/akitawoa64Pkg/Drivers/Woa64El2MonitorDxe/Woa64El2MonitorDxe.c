@@ -122,6 +122,8 @@ NtKnown (
 #define HVC_STAGE2        0x4158               // the boot CPU after ExitBootServices: stage 2 on (UFS MMIO traps)
 #define HVC_WDT_HANDOFF   0x4159               // Woa64Wdt.sys: Windows feeds the watchdogs now (x0 = armed ones)
 #define HVC_TRACE         0x415A               // a Woa64 driver's bring-up trace point: x0 = 4-char tag, x1/x2 = values
+#define HVC_RESTART_POLL  0x415B               // Woa64Wdt.sys, every kick: x0 = 1 back when Windows should restart itself
+#define RESTART_GRACE_S   60                   // .. and the watchdogs fire if it has not reset this much later
 #define TRACE_HVC_BUDGET  200
 #define UFS_BLOCK         0x13200000ULL        // the 2 MiB block holding the UFS host (DSDT UFS0)
 #define UFS_LOG_BUDGET    0                    // UFS register accesses logged (16000 while the storage path was
@@ -234,6 +236,10 @@ STATIC BOOLEAN          mWdtWindows;          // Woa64Wdt.sys took over: no more
 #define SNAPSHOT_S       (PLANNED_RESET_S ? PLANNED_RESET_S : 300)   // process snapshots end here
 STATIC UINT64           mOsStart;
 STATIC BOOLEAN          mPlannedReset;
+STATIC BOOLEAN          mRestartAsked;         // the planned reset asked Windows to restart (HVC_RESTART_POLL)
+STATIC BOOLEAN          mRestartTaken;         // .. and Woa64Wdt.sys got the answer
+STATIC UINT64           mRestartAskedAt;
+STATIC volatile UINT8   mRestartForced;
 
 STATIC
 VOID
@@ -739,6 +745,7 @@ STATIC UINT64           mBp5Va;                // breakpoint 5: PsSetCreateProce
 STATIC UINT64           mBp5Ret[NCPU];
 STATIC UINT64           mScDtb;                // svchost -k WPNetwork (the newest): its system calls are logged
 STATIC UINT32           mCalls;                // .. so many so far (LogUserSyscall)
+STATIC BOOLEAN          mScEarly = TRUE;       // .. every process's, from the start until a process is picked
 STATIC BOOLEAN          mOobeSc;               // the first oobe.exe took over mScDtb
 STATIC UINT64           mTraceEp[4];           // their EPROCESS
 STATIC UINT64           mTraceDtb[4];          // processes whose file opens are logged (TRACE_PROCESS names)
@@ -1394,7 +1401,11 @@ LogUserSyscall (
   STATIC UINT32   mStrings;
   STATIC UINT32   mRaw;                                             // unnamed calls still to log (after a marker)
 
-  if ((mScDtb == 0) || (Dtb != mScDtb) || (mCalls >= 1500)) {
+  if (mScEarly && ((mScDtb != 0) || (mCalls >= 1400))) {         // early mode ends when a process is picked
+    mScEarly = FALSE;
+  }
+
+  if ((!mScEarly && ((mScDtb == 0) || (Dtb != mScDtb))) || (mCalls >= 1500)) {
     return;
   }
 
@@ -1520,7 +1531,7 @@ LogUserSyscall (
     return;
   }
 
-  if ((Name[0] == 0) || (Num == 0x17)) {                            // only what names something; no value reads
+  if ((Name[0] == 0) || ((Num == 0x17) && !mScEarly)) {           // only what names something; no value reads
     return;
   }
 
@@ -1561,7 +1572,11 @@ LogUserSyscall (
 
   mCalls++;
   if ((Oa != 0) || (Us != 0)) {
-    Log (Cpu, "scn %x root %x %s | acc %x lr %x", Num, Root & 0xFFFFFFFF, Name, F->X[1], F->X[30]);
+    if (mScEarly) {
+      Log (Cpu, "scn %x d%x root %x %s | acc %x lr %x", Num, Dtb >> 12, Root & 0xFFFFFFFF, Name, F->X[1], F->X[30]);
+    } else {
+      Log (Cpu, "scn %x root %x %s | acc %x lr %x", Num, Root & 0xFFFFFFFF, Name, F->X[1], F->X[30]);
+    }
   } else {
     Log (Cpu, "sc %x: %x %x %x %x lr %x", Num, F->X[0], F->X[1], F->X[2], F->X[3], F->X[30]);
   }
@@ -1795,6 +1810,90 @@ LogUserStack (
   if (!mModules[T]) {
     mModules[T] = TRUE;
     LogModuleBases (Cpu, mTraceEp[T], Dtb);
+  }
+}
+
+// any process (bring-up of the post-OOBE crash loop): an EL0 abort at a NULL-ish or kernel address, an EL0 BRK
+// (__fastfail is brk #0xf003), NtRaiseException, or NtTerminateProcess with an error status. Logged when the kernel
+// reads ESR_EL1 for it, so the user registers are still live. The faulting process's module bases follow at the
+// next process scan (LogProcesses), to place pc / lr / frames offline.
+#define UFAULT_BUDGET  32
+#define UFAULT_PROCS   6
+STATIC UINT32   mUfaults;
+STATIC UINT64   mUfaultDtb[UFAULT_PROCS];
+STATIC BOOLEAN  mUfaultMods[UFAULT_PROCS];
+
+STATIC
+VOID
+LogUserFault (
+  UINTN        Cpu,
+  EL2_FRAME    *F,
+  UINT64       Esr
+  )
+{
+  UINT64  Dtb = READ_SYSREG (ttbr0_el1) & 0x0000FFFFFFFFF000ULL;
+  UINT64  Ec  = (Esr >> 26) & 0x3F;
+  UINT64  Far = READ_SYSREG (far_el1);
+  UINT64  Fp  = F->X[29];
+  UINT64  V[4];
+  UINTN   N;
+
+  if (Ec == 0x15) {                                           // svc: only NtRaiseException / error exits
+    if ((mNt == NULL) || !(((Esr & 0xFFFF) == mNt->ScRaise) || (((Esr & 0xFFFF) == 0x2C) && ((F->X[1] >> 31) & 1)))) {
+      return;
+    }
+  } else if ((Ec == 0x20) || (Ec == 0x24)) {                  // aborts: NULL page or a kernel address only (demand
+    if ((Far >= 0x10000) && ((Far >> 47) == 0)) {             // paging and copy-on-write look like the rest)
+      return;
+    }
+  } else if (Ec != 0x3C) {                                    // brk
+    return;
+  }
+
+  if (mUfaults >= UFAULT_BUDGET) {
+    return;
+  }
+
+  mUfaults++;
+  for (N = 0; N < UFAULT_PROCS; N++) {
+    if ((mUfaultDtb[N] == Dtb) || (mUfaultDtb[N] == 0)) {
+      mUfaultDtb[N] = Dtb;
+      break;
+    }
+  }
+
+  Log (Cpu, "ufault dtb %x esr %x far %x pc %x lr %x fp %x", Dtb, Esr, Far, READ_SYSREG (elr_el1), F->X[30], Fp);
+  Log (Cpu, "  x0.. %x %x %x %x %x %x", F->X[0], F->X[1], F->X[2], F->X[3], F->X[4], F->X[5]);
+  Log (Cpu, "  x19.. %x %x %x %x %x %x", F->X[19], F->X[20], F->X[21], F->X[22], F->X[23], F->X[24]);
+  if ((Ec == 0x15) && ((Esr & 0xFFFF) == mNt->ScRaise)) {     // NtRaiseException (record, context, first chance)
+    V[0] = V[1] = V[2] = V[3] = 0;
+    SpaceRead64 (Dtb, F->X[0], &V[0]);
+    SpaceRead64 (Dtb, F->X[0] + 0x10, &V[1]);
+    SpaceRead64 (Dtb, F->X[0] + 0x20, &V[2]);
+    SpaceRead64 (Dtb, F->X[0] + 0x28, &V[3]);
+    Log (Cpu, "  record: code/flags %x address %x params %x %x", V[0], V[1], V[2], V[3]);
+    V[0] = V[1] = V[2] = 0;
+    SpaceRead64 (Dtb, F->X[1] + 0x108, &V[0]);
+    SpaceRead64 (Dtb, F->X[1] + 0xF8, &V[1]);
+    SpaceRead64 (Dtb, F->X[1] + 0xF0, &V[2]);
+    Log (Cpu, "  context: pc %x lr %x fp %x", V[0], V[1], V[2]);
+    if (V[2] != 0) {
+      Fp = V[2];
+    }
+  }
+
+  for (N = 0; (N < 20) && (Fp != 0) && ((Fp & 7) == 0); N++) {
+    V[0] = V[1] = 0;
+    if (!SpaceRead64 (Dtb, Fp, &V[0]) || !SpaceRead64 (Dtb, Fp + 8, &V[1])) {
+      break;
+    }
+
+    Log (Cpu, "  uframe %x", V[1]);
+    if (V[0] <= Fp) {
+      break;
+    }
+
+    Fp = V[0];
   }
 }
 
@@ -2135,6 +2234,18 @@ LogProcesses (
         mSeen[mSeenCount++] = Dtb;
         if ((Name[0] == 's') && (Name[1] == 'e') && (Name[2] == 'r') && (Name[3] == 'v')) {
           mServicesDtb = Dtb;
+        }
+      }
+
+      {
+        UINTN  U;
+
+        for (U = 0; U < UFAULT_PROCS; U++) {
+          if ((mUfaultDtb[U] != 0) && (mUfaultDtb[U] == (Dtb & 0x0000FFFFFFFFF000ULL)) && !mUfaultMods[U]) {
+            mUfaultMods[U] = TRUE;
+            Log (Cpu, "  ufault modules of pid %d %s, dtb %x", Pid, Name, Dtb);
+            LogModuleBases (Cpu, Entry - Links, Dtb);
+          }
         }
       }
 
@@ -2764,7 +2875,7 @@ HandleSmc (
       break;
 
     case 0x84000009:
-      Log (Cpu, "psci SYSTEM_RESET from %x", F->Elr);
+      Log (Cpu, "psci SYSTEM_RESET from %x%s", F->Elr, mRestartAsked ? " (the requested restart)" : "");
       break;
 
     default:
@@ -2864,19 +2975,42 @@ STATIC volatile UINT8  mPlannedResetTaken;
 
 STATIC
 VOID
+FireWatchdogs (
+  UINTN  Cpu
+  )
+{
+  STATIC CONST UINT64  WdtR[2] = { 0x10060000ULL, 0x10070000ULL };
+
+  UINT32  Index;
+
+  Log (Cpu, "firing the APC watchdogs now (warm reset keeps this log)");
+  for (Index = 0; Index < 2; Index++) {
+    *(volatile UINT32 *)(UINTN)(WdtR[Index] + 4) = 0x100;   // WTDAT: a reload by Woa64Wdt cannot save it any more
+    *(volatile UINT32 *)(UINTN)(WdtR[Index] + 8) = 0x100;   // WTCNT
+    *(volatile UINT32 *)(UINTN)WdtR[Index] |= 0x21;         // WTCON: enable + reset output
+  }
+}
+
+STATIC
+VOID
 PlannedReset (
   UINTN  Cpu
   )
 {
   CORE_SLOT  *Me = &mCoreSlot[Cpu];
 
+  if (mRestartAsked && (READ_SYSREG (cntpct_el0) - mRestartAskedAt >= RESTART_GRACE_S * CNT_FREQ) &&
+      !__atomic_test_and_set (&mRestartForced, __ATOMIC_SEQ_CST))
+  {
+    Log (Cpu, "Windows did not restart within %d s of the request (%s): forced reset", (UINT64)RESTART_GRACE_S,
+         mRestartTaken ? "Woa64Wdt.sys got it" : "Woa64Wdt.sys never asked");
+    FireWatchdogs (Cpu);
+    return;
+  }
+
   if ((PLANNED_RESET_S != 0) && mOsRunning && !mPlannedReset && (READ_SYSREG (cntpct_el0) - mOsStart >= PLANNED_RESET_S * CNT_FREQ) &&
       !__atomic_test_and_set (&mPlannedResetTaken, __ATOMIC_SEQ_CST))
   {
-    STATIC CONST UINT64  WdtR[2] = { 0x10060000ULL, 0x10070000ULL };
-
-    UINT32  Index;
-
     mPlannedReset = TRUE;
     Log (Cpu, "planned reset after %d s of OS time (still alive, wfi #%d, watchdogs %s)", (UINT64)PLANNED_RESET_S,
          Me->Wfi, mWdtWindows ? "fed by Windows" : "fed by the monitor");
@@ -2928,11 +3062,14 @@ PlannedReset (
     }
     LogDevnodes (Cpu);
     LogDisplay (Cpu, "planned reset");
-    Log (Cpu, "firing the APC watchdogs now (warm reset keeps this log)");
-    for (Index = 0; Index < 2; Index++) {
-      *(volatile UINT32 *)(UINTN)(WdtR[Index] + 4) = 0x100;   // WTDAT: a reload by Woa64Wdt cannot save it any more
-      *(volatile UINT32 *)(UINTN)(WdtR[Index] + 8) = 0x100;   // WTCNT
-      *(volatile UINT32 *)(UINTN)WdtR[Index] |= 0x21;         // WTCON: enable + reset output
+    if (mWdtWindows) {                                      // Windows restarts itself: hives and volumes flushed
+      mRestartAskedAt = READ_SYSREG (cntpct_el0);
+      __atomic_thread_fence (__ATOMIC_SEQ_CST);             // the time is in place before the flag
+      mRestartAsked   = TRUE;
+      Log (Cpu, "asking Windows to restart itself (Woa64Wdt.sys); forced reset if it has not in %d s",
+           (UINT64)RESTART_GRACE_S);
+    } else {
+      FireWatchdogs (Cpu);
     }
   }
 }
@@ -3235,6 +3372,10 @@ HandleMsr (
       }
       if ((((Value >> 26) & 0x3F) == 0x15) && ((READ_SYSREG (spsr_el1) & 0xF) == 0)) {
         LogUserSyscall (Cpu, F, Value & 0xFFFF);
+      }
+
+      if ((READ_SYSREG (spsr_el1) & 0xF) == 0) {
+        LogUserFault (Cpu, F, Value);
       }
 
       if ((((Value >> 26) & 0x3F) == 0x15) && ((READ_SYSREG (spsr_el1) & 0xF) == 0) &&
@@ -4454,6 +4595,12 @@ Woa64El2Sync (
         Log (Cpu, "watchdogs: Woa64Wdt.sys feeds them now (armed %x, from %x); the monitor stops its kicks",
              F->X[0], F->Elr - 4);
         F->X[0] = 0;
+      } else if ((Esr & 0xFFFF) == HVC_RESTART_POLL) {
+        F->X[0] = mRestartAsked ? 1 : 0;
+        if (mRestartAsked && !mRestartTaken) {
+          mRestartTaken = TRUE;
+          Log (Cpu, "Woa64Wdt.sys took the restart request (from %x)", F->Elr - 4);
+        }
       } else if ((Esr & 0xFFFF) == HVC_TRACE) {
         STATIC UINT32  mTraceHvcs;
         CHAR8          Tag[5];
