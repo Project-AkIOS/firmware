@@ -115,5 +115,13 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "AKIOS ", "AKITAWOA", 0x00000002)
                 Memory32Fixed (ReadWrite, 0x10CB0000, 0x00001000)
             })
         }
+
+        // thermal guard: the SoC's TMU sensors, read through ACPM (APM mailbox 0x15110000, SRAM 0x15700000). No _CRS:
+        // TCH0 owns those ranges (Woa64Touch uses ACPM's PMIC channel); Woa64Thermal maps them itself, channel 9 only
+        Device (THM0)
+        {
+            Name (_HID, "AKWP0007")
+            Name (_UID, 0)
+        }
     }
 }
