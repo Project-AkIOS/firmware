@@ -11,8 +11,13 @@
   PACKAGE_GUID      = 9C3E5B71-2A84-4D6F-B1E0-73F2A9C4D815
   PACKAGE_VERSION   = 0.1
 
+[Includes]
+  Include
+
 [Guids]
   gAkitawoa64PkgTokenSpaceGuid = { 0x4e8b2c17, 0x6d3a, 0x4f91, { 0xa5, 0x2c, 0x8e, 0x07, 0xb3, 0x61, 0xd9, 0x4f } }
+  # ABL's device tree /chosen values, SEC -> DXE (Include/Woa64Chosen.h)
+  gWoa64ChosenHobGuid = { 0x7c41e2d9, 0x58b3, 0x4a06, { 0x9e, 0x1f, 0x26, 0xd4, 0x8b, 0x70, 0xc3, 0x5a } }
 
 [PcdsFixedAtBuild]
   # the clock's base, in Unix seconds (Woa64RtcLib): set from WOA64_RTC_BASE in akitawoa64.dsc

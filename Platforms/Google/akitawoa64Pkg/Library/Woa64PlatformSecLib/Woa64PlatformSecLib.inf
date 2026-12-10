@@ -1,0 +1,31 @@
+## woa64 copy of ZumaPkg PlatformSecLib + Woa64Chosen
+##
+#  Copyright (c) 2011-2012, ARM Limited. All rights reserved.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = Woa64PlatformSecLib
+  FILE_GUID                      = 5E0A7C3D-91B2-4F64-A8D1-3B6F02C9E471
+  MODULE_TYPE                    = SEC
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = PlatformSecLib
+
+[Sources]
+  PlatformSec.c
+  Woa64Chosen.c
+
+[Sources.AArch64]
+  AArch64/Woa64PlatformHelper.S
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  MdePkg/MdePkg.dec
+  SiliciumPkg/SiliciumPkg.dec
+  ZumaPkg/ZumaPkg.dec
+  akitawoa64Pkg/akitawoa64.dec
+
+[LibraryClasses]
+  IoLib
+  MemoryMapHelperLib

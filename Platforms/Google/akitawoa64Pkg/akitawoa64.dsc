@@ -84,6 +84,9 @@
   # Memory Libraries
   #
   MemoryMapLib|akitawoa64Pkg/Library/Woa64MemoryMapLib/Woa64MemoryMapLib.inf
+  # SEC: zuma's platform setup plus ABL's device tree /chosen values (x0 at entry) -> HOB (Woa64Chosen.h)
+  PlatformSecLib|akitawoa64Pkg/Library/Woa64PlatformSecLib/Woa64PlatformSecLib.inf
+  PlatformPeiLib|akitawoa64Pkg/Library/Woa64PlatformPeiLib/Woa64PlatformPeiLib.inf
   # debug text to pstore only, never onto the panel (keeps the logo through ExitBootServices)
   SerialPortLib|akitawoa64Pkg/Library/Woa64PstoreSerialPortLib/Woa64PstoreSerialPortLib.inf
   # the clock: a 2016 date (WOA64_RTC_BASE) plus the arch counter, in place of SiliciumPkg's null library
@@ -109,6 +112,7 @@
   akitawoa64Pkg/Drivers/Woa64ConsoleDxe/Woa64ConsoleDxe.inf
   akitawoa64Pkg/Drivers/Woa64WatchdogDxe/Woa64WatchdogDxe.inf
   akitawoa64Pkg/Drivers/Woa64RngDxe/Woa64RngDxe.inf
+  akitawoa64Pkg/Drivers/Woa64ChosenDxe/Woa64ChosenDxe.inf   # W64C: ABL /chosen values for Windows drivers
   # bring-up tool (not in the firmware volume): the ACPI tables as installed, run from the ESP
   ShellPkg/Application/AcpiViewApp/AcpiViewApp.inf {
     <LibraryClasses>

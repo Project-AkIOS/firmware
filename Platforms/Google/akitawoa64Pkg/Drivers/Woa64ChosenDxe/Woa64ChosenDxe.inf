@@ -1,0 +1,39 @@
+##
+#  ABL's device tree /chosen values (Woa64Chosen record from SEC) as the OEM ACPI table "W64C" for Windows drivers.
+#
+#  Copyright (c) 2026, AkIOS contributors.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010019
+  BASE_NAME      = Woa64ChosenDxe
+  FILE_GUID      = 6B92D0E4-7A3C-4C18-B5F6-0E41A87D2C95
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 0.1
+  ENTRY_POINT    = Woa64ChosenDxeEntry
+
+[Sources]
+  Woa64ChosenDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  akitawoa64Pkg/akitawoa64.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  HobLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEfiAcpiTableProtocolGuid     ## CONSUMES
+
+[Guids]
+  gWoa64ChosenHobGuid           ## CONSUMES
+
+[Depex]
+  gEfiAcpiTableProtocolGuid
