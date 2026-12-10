@@ -68,7 +68,8 @@ ASM_FUNC(Woa64El2Setup)
   msr   vpidr_el2, x10
   mrs   x10, mpidr_el1
   msr   vmpidr_el2, x10
-  mov   x10, #3                     // EL1 may read the physical counter and use the physical timer
+  mov   x10, #0x67                  // EL1 may read the physical counter and use the physical timer (bits 0-1);
+                                    // an event stream (EVNTEN, bit 6 of the counter: ~5 us) wakes the WFE below
   msr   cnthctl_el2, x10
   msr   cntvoff_el2, xzr
   mov   x10, #0xF                   // ICC_SRE_EL2: SRE, DFB, DIB, Enable (EL1 uses the GIC system registers)

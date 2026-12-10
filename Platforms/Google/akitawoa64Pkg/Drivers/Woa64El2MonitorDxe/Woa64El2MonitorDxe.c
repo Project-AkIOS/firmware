@@ -124,7 +124,7 @@ NtKnown (
 #define HVC_TRACE         0x415A               // a Woa64 driver's bring-up trace point: x0 = 4-char tag, x1/x2 = values
 #define HVC_RESTART_POLL  0x415B               // Woa64Wdt.sys, every kick: x0 = 1 back when Windows should restart itself
 #define RESTART_GRACE_S   60                   // .. and the watchdogs fire if it has not reset this much later
-#define TRACE_HVC_BUDGET  200
+#define TRACE_HVC_BUDGET  1000
 #define UFS_BLOCK         0x13200000ULL        // the 2 MiB block holding the UFS host (DSDT UFS0)
 #define UFS_LOG_BUDGET    0                    // UFS register accesses logged (16000 while the storage path was
                                                // brought up); 0: only counted, for the summary
@@ -2819,6 +2819,51 @@ LogEtw (
   Log (Cpu, "etw: %d events", (UINT64)Hits);
 }
 
+// ---- power off: as Android's reboot driver does it (the PMU's PS_HOLD_CONTROL, offset 0x3e9c in the device tree's
+// exynos-debug-test node; bit 8 = PS_HOLD driven high by the SoC). Cleared, the PMIC cuts the supplies unless
+// something else holds them (USB power: then the phone stays on and SYSTEM_OFF goes on to EL3 as before).
+#define PMU_SMC_SEC_REG     0x82000504u
+#define PS_HOLD_CONTROL     0x15463E9CULL
+#define PS_HOLD_DATA        (1u << 8)
+
+STATIC
+UINT64
+PmuSecure (
+  IN UINT64  Reg,
+  IN UINT64  Op,                                            // 0 read, 1 write
+  IN UINT64  Value
+  )
+{
+  EL2_FRAME  S;
+
+  ZeroMem (&S, sizeof (S));
+  S.X[0] = PMU_SMC_SEC_REG;
+  S.X[1] = Reg;
+  S.X[2] = Op;
+  S.X[3] = Value;
+  Woa64El2Smc (&S);
+  return S.X[0];
+}
+
+STATIC
+VOID
+PowerOff (
+  IN UINTN  Cpu
+  )
+{
+  UINT64  Before = PmuSecure (PS_HOLD_CONTROL, 0, 0);
+  UINT64  T0;
+
+  Log (Cpu, "power off: PS_HOLD_CONTROL %x -> clearing bit 8", Before);
+  PmuSecure (PS_HOLD_CONTROL, 1, Before & ~(UINT64)PS_HOLD_DATA);
+  T0 = READ_SYSREG (cntpct_el0);
+  while (READ_SYSREG (cntpct_el0) - T0 < CNT_FREQ) {
+  }
+
+  Log (Cpu, "power off: still running 1 s later (PS_HOLD_CONTROL %x; external power?): SYSTEM_OFF to EL3",
+    PmuSecure (PS_HOLD_CONTROL, 0, 0));
+}
+
 STATIC
 VOID
 HandleSmc (
@@ -2872,6 +2917,7 @@ HandleSmc (
 
     case 0x84000008:
       Log (Cpu, "psci SYSTEM_OFF from %x", F->Elr);
+      PowerOff (Cpu);                                       // returns only if the phone stayed on
       break;
 
     case 0x84000009:
@@ -3167,9 +3213,12 @@ HandleWfi (
   PlannedReset (Cpu);
   UfsLostCompletionCheck (Cpu, Now);
 
-  // the WFI itself: until an IRQ or FIQ is pending (ISR_EL1 at EL2 shows the physical lines) or 1 ms passed
+  // the WFI itself: until an IRQ or FIQ is pending (ISR_EL1 at EL2 shows the physical lines) or 1 ms passed. The core
+  // waits in WFE between looks (woken by the counter's event stream every ~5 us, CNTHCTL_EL2 in El2Monitor.S): a
+  // bare loop here kept every core running flat out while Windows idled (2026-12-09: 90 C once the clocks went up).
   Deadline = Now + CNT_FREQ / 1000;
   while (((READ_SYSREG (isr_el1) & 0xC0) == 0) && (READ_SYSREG (cntpct_el0) < Deadline)) {
+    __asm__ volatile ("wfe" : : : "memory");
   }
 
   if ((READ_SYSREG (isr_el1) & 0x80) != 0) {
