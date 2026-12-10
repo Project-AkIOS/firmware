@@ -123,5 +123,28 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "AKIOS ", "AKITAWOA", 0x00000002)
             Name (_HID, "AKWP0007")
             Name (_UID, 0)
         }
+
+        // GPU stage-1 probe (Woa64Gpu): Mali-G715 power status and identity, reads only by default. No _CRS: the
+        // driver maps G3D's registers itself (read-only probe; no interrupt used yet)
+        Device (GPU0)
+        {
+            Name (_HID, "AKWP0008")
+            Name (_UID, 0)
+        }
+
+        // Wi-Fi stage 1 (Woa64Wifi): BCM4383 on PCIe channel 1, the driver owns the link (no root complex for pci.sys)
+        Device (WLN0)
+        {
+            Name (_HID, "AKWP0009")
+            Name (_UID, 0)
+        }
+
+        // cellular modem stage A (Woa64Modem): Exynos 5300 on PCIe channel 0 + shared RAM outside Windows' memory map;
+        // the driver owns the link and maps everything itself (polled, no _CRS yet)
+        Device (MDM0)
+        {
+            Name (_HID, "AKWP000A")
+            Name (_UID, 0)
+        }
     }
 }
