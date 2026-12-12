@@ -124,12 +124,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "AKIOS ", "AKITAWOA", 0x00000002)
             Name (_UID, 0)
         }
 
-        // GPU stage-1 probe (Woa64Gpu): Mali-G715 power status and identity, reads only by default. No _CRS: the
-        // driver maps G3D's registers itself (read-only probe; no interrupt used yet)
+        // GPU (Woa64Gpu): Mali-G715. The driver maps G3D's registers itself once it saw the power domains on; the
+        // _CRS has only the JOB interrupt (mali@1F000000's "JOB", SPI 347: a kept GPU's jobs wake on it; the MMU and
+        // GPU interrupts, 380 and 378, are not taken)
         Device (GPU0)
         {
             Name (_HID, "AKWP0008")
             Name (_UID, 0)
+            Name (_CRS, ResourceTemplate ()
+            {
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 379 }
+            })
         }
 
         // Wi-Fi stage 1 (Woa64Wifi): BCM4383 on PCIe channel 1, the driver owns the link (no root complex for pci.sys)
